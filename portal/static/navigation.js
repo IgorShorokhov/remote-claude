@@ -15,7 +15,7 @@
   var section;
   var label = document.querySelector('#navigation-sessions .navigation-label');
   var actions = P.el('ul', { id: 'mode-actions', class: 'mode-actions', 'aria-label': 'Actions' });
-  var icons = {
+  var icons = P.navIcons = {
     code: ['Code Web', 'm8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16'],
     prompts: ['Prompts', 'M6 3h9l4 4v14H6V3m8 0v5h5M9 12h7m-7 4h7'],
     skills: ['Skills', 'M12 3l2.4 5.4L20 9.2l-4.2 3.9 1.1 5.9L12 16.1 7.1 19l1.1-5.9L4 9.2l5.6-.8L12 3'],
@@ -28,14 +28,16 @@
     pc: ['Remote PC', 'M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2m8 14v4m-4 0h8'],
     sync: ['File sync', 'M20 7a8 8 0 0 0-13-3L3 8m0-5v5h5m-4 9a8 8 0 0 0 13 3l4-4m0 5v-5h-5'],
     vpn: ['VPN', 'M12 2 3 6v6c0 5 9 10 9 10s9-5 9-10V6l-9-4m-4 10 3 3 5-6'],
+    settings: ['Settings', 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6m7.4-3c0-.4 0-.8-.1-1.2l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-2-1.2L14.5 3h-5l-.4 2.6a7.6 7.6 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6a7.4 7.4 0 0 0 0 2.4l-2 1.6 2 3.4 2.4-1a7.6 7.6 0 0 0 2 1.2l.4 2.6h5l.4-2.6a7.6 7.6 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2'],
     access: ['Access', 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8m10-3v6m3-3h-6'],
     history: ['Chat history', 'M3 11a9 9 0 1 1 2 7M3 4v7h7m2-5v6l4 2'],
-    backup: ['API Agent', 'M9 3h6m-3 0v4M5 7h14a2 2 0 0 1 2 2v10H3V9a2 2 0 0 1 2-2m4 5h.01M15 12h.01M8 16h8']
+    backup: ['API Agent', 'M9 3h6m-3 0v4M5 7h14a2 2 0 0 1 2 2v10H3V9a2 2 0 0 1 2-2m4 5h.01M15 12h.01M8 16h8'],
+    rustvy: ['Rustvy · OpenCode', 'M12 2 4 6v6c0 5.2 3.4 8.6 8 10 4.6-1.4 8-4.8 8-10V6l-8-4m-2.5 6 5 5m0-5-5 5']
   };
   function decorate() {
     var tabs = document.getElementById('tabs');
-    // Always in view; the rest sits under Other. Computers is here because people come to the portal to connect a computer (17 Nov 2026).
-    var MAIN = ['code', 'backup', 'console', 'prompts', 'skills', 'devices'];
+    // Always in view; the rest sits under Other. Computers, instructions, memory and the owner's server pages live in Settings (19 Nov 2026).
+    var MAIN = ['code', 'rustvy', 'backup', 'console', 'prompts', 'skills', 'settings'];
     var other = document.getElementById('navigation-other');
     if (!other) {
       tabs.removeAttribute('role');
@@ -79,12 +81,12 @@
     var add = host.querySelector('.code-side > .row .primary') || document.querySelector('.tools-code-actions .primary');
     if (add) add.click();
   }
-  function sideOf(id) { return id === 'backup' || id === 'prompts' || id === 'skills' ? id : 'code'; }
+  function sideOf(id) { return id === 'backup' || id === 'prompts' || id === 'skills' || id === 'rustvy' ? id : 'code'; }
   function modeActions(id, node) {
-    var own = id === 'code' || id === 'console' || id === 'backup' || id === 'prompts' || id === 'skills';
+    var own = id === 'code' || id === 'console' || id === 'backup' || id === 'prompts' || id === 'skills' || id === 'rustvy';
     decorate();
     host.querySelectorAll('.code-side,.prompt-side').forEach(function (side) { side.hidden = !own || side.dataset.portalTab !== sideOf(id); });
-    label.textContent = id === 'skills' ? 'Skills' : id === 'prompts' ? 'Prompts' : id === 'backup' ? 'API Agent chats' : id === 'code' ? 'Chats' : id === 'console' ? 'Consoles' : 'Actions';
+    label.textContent = id === 'skills' ? 'Skills' : id === 'prompts' ? 'Prompts' : id === 'backup' ? 'API Agent chats' : id === 'rustvy' ? (P.rustvyEngine && P.rustvyEngine() === 'rustvy-opencode' ? 'OpenCode chats' : 'Rustvy chats') : id === 'code' ? 'Chats' : id === 'console' ? 'Consoles' : 'Actions';
     actions.textContent = '';
     actions.hidden = own;
     if (own) return;
@@ -109,10 +111,12 @@
   open.addEventListener('click', function () { display(!expanded, true); });
   close.addEventListener('click', function () { display(false, true); });
   backdrop.addEventListener('click', function () { display(false, true); });
+  // A click inside a chat list opens the section that list belongs to: clicking a Rustvy chat stays in Rustvy.
   nav.addEventListener('click', function (ev) {
     var side = ev.target.closest('.code-side');
-    if (side && side.dataset.portalTab === 'backup') return;
-    if (side && current !== 'code' && current !== 'console') P.show('code');
+    if (!side) return;
+    var tab = side.dataset.portalTab;
+    if (tab && tab !== 'code' && current !== tab && current !== 'console') P.show(tab);
   }, true);
   nav.addEventListener('click', function (ev) {
     if (ev.target.closest('.code-side > .row .primary')) selected();
@@ -120,7 +124,7 @@
     if (ev.target.closest('.prompt-open')) { P.show('prompts'); selected(); return; }
     if (ev.target.closest('.sess-open')) {
       var side = ev.target.closest('.code-side');
-      P.show(side && side.dataset.portalTab === 'backup' ? 'backup' : current === 'console' ? 'console' : 'code');
+      P.show(side && side.dataset.portalTab && side.dataset.portalTab !== 'code' ? side.dataset.portalTab : current === 'console' ? 'console' : 'code');
     }
     if (ev.target.closest('.tab, .sess-open, .prompt-open, .prompt-new')) selected();
   });
@@ -135,6 +139,16 @@
     }
   });
   mobile.addEventListener('change', function () { display(!mobile.matches, false); });
+  // On the phone the drawer follows the finger from anywhere on the page, then settles open or closed on release.
+  if (window.Portal && P.gestures && P.gestures.navSwipe) {
+    P.gestures.navSwipe({
+      nav: nav,
+      backdrop: backdrop,
+      active: function () { return mobile.matches; },
+      isOpen: function () { return expanded; },
+      settle: function (value) { display(!!value, false); }
+    });
+  }
   function heading() {
     var button = document.querySelector('#tabs [data-id="' + current + '"]');
     var sessionTitle = section && section.querySelector('.term-title');

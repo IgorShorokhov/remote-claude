@@ -2,7 +2,7 @@
   var P = window.Portal;
   var el = P.el;
   var box = null;
-  var listBox = null;
+  var listBox = null, noticeBox = null;
   var timer = null;
   var loaded = false, drawn = "", seen = {};
 
@@ -65,8 +65,22 @@
     return out;
   }
 
+  function showRemoved(labels) {
+    if (!noticeBox) return;
+    noticeBox.textContent = "";
+    if (!labels.length) return;
+    var ok = el("button", { class: "btn", type: "button", text: "Понятно" });
+    ok.addEventListener("click", function () { P.api("DELETE", "/api/devices/notice").then(load); });
+    noticeBox.appendChild(el("div", { class: "warn" }, [
+      el("strong", { text: "Подключение удалено в связи со сменой сервера. " }),
+      document.createTextNode("Недоступные устройства отключены: " + labels.join(", ") + ". Установите их заново ниже. "),
+      ok
+    ]));
+  }
+
   // The list is polled every 10 s: an unchanged answer leaves the rows alone, and only a newly connected device slides in.
   function render(r) {
+    showRemoved(r.removed || []);
     var key = JSON.stringify(r.devices);
     if (key === drawn) return;
     drawn = key;
@@ -102,6 +116,8 @@
     section.appendChild(box);
     box.appendChild(el("h2", { text: "Your computers and browsers" }));
     box.appendChild(el("p", { class: "dev-lead", text: "Connect your own computer or Chrome and Claude, in your chats, can work on them. Only your chats can reach what you connect: other accounts never see it." }));
+    noticeBox = el("div", {});
+    box.appendChild(noticeBox);
     listBox = el("div", { class: "dev-list" });
     box.appendChild(listBox);
     listBox.appendChild(el("div", { class: "stub", text: "Loading..." }));

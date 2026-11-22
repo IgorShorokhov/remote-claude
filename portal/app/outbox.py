@@ -7,7 +7,7 @@ from urllib.parse import quote
 from . import users
 
 NAME = "outbox"
-MAX_BYTES = 50 * 1024 * 1024
+MAX_BYTES = 250 * 1024 * 1024
 MAX_FILES = 200
 PREVIEW_TEXT_MAX = 2 * 1024 * 1024
 PREVIEW_TYPES = {
@@ -132,7 +132,7 @@ def open_file(folder: Path | None, name: str):
         raise OutboxError(403, "Regular files only, no links")
     if st.st_size > MAX_BYTES:
         os.close(fd)
-        raise OutboxError(413, "File is over 50 MB and cannot be downloaded here")
+        raise OutboxError(413, "File is over 250 MB and cannot be downloaded here")
     return fd, st.st_size
 
 

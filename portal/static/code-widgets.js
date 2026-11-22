@@ -18,6 +18,13 @@
     (children || []).forEach(function (child) { node.appendChild(child); });
     return node;
   }
+  // A node whose text may carry inline Markdown. The text is cut first, so the cap holds for the Markdown source too.
+  function rich(tag, cls, text, max) {
+    var node = el(tag, cls ? { class: cls } : {});
+    text = String(text == null ? "" : text).slice(0, max || 200);
+    if (P.CodeMarkdown && P.CodeMarkdown.inline) P.CodeMarkdown.inline(node, text); else node.textContent = text;
+    return node;
+  }
   function clean(value, max) { return typeof value === "string" ? value.trim().slice(0, max) : ""; }
   function finite(value) { return typeof value === "number" && isFinite(value); }
   function parse(source) {
@@ -27,8 +34,8 @@
   function toneOf(value, fallback) { return TONES.indexOf(value) >= 0 ? value : fallback; }
   function section(kind, title, note, children) {
     var head = [];
-    if (title) head.push(el("div", { class: "md-widget-title", text: title }));
-    if (note) head.push(el("p", { class: "md-widget-note", text: note }));
+    if (title) head.push(rich("div", "md-widget-title", title, 160));
+    if (note) head.push(rich("p", "md-widget-note", note, 300));
     return el("section", { class: "md-widget " + kind }, head.concat(children));
   }
   // Line-based blocks: one item per line, a list marker or a leading [colour] tag is allowed, "|" separates the parts of a line.
@@ -61,9 +68,21 @@
   }
   function legend(names) {
     return el("div", { class: "md-legend" }, names.map(function (name, index) {
-      return el("span", { class: "md-legend-item" }, [el("span", { class: "md-sw s" + (index % 6) }), el("span", { text: name })]);
+      return el("span", { class: "md-legend-item" }, [el("span", { class: "md-sw s" + (index % 6) }), rich("span", "", name, 60)]);
     }));
   }
+  // The drawing is laid out in its own units and then scaled to the column, so text set in units would shrink with it.
+  // --u is "units per screen pixel": the CSS multiplies every font size by it, so labels stay the size they are meant to be.
+  function fit(draw, width, low, high) {
+    var apply = function () {
+      var shownWidth = draw.getBoundingClientRect().width;
+      if (shownWidth > 0) draw.style.setProperty("--u", Math.max(low, Math.min(high, width / shownWidth)).toFixed(3));
+    };
+    apply();
+    if (window.ResizeObserver) new ResizeObserver(apply).observe(draw);
+  }
+  // The column the chart will sit in is not known while the node is being built, so it is estimated from the window.
+  function columnWidth() { return Math.max(280, Math.min(640, (document.documentElement.clientWidth || 360) - 56)); }
   function pie(info, data) {
     var items = Array.isArray(data.items) ? data.items : null;
     if (!items || items.length < 2 || items.length > 12) return null;
@@ -110,26 +129,28 @@
       if (!one || !Array.isArray(one.y) || one.y.length !== count || !one.y.every(finite)) return null;
       rows.push({ name: clean(one.name, 40) || "Series " + (i + 1), y: one.y });
     }
-    var W = 640, H = 320, R = 16, T = 24, B = 44;
+    var W = columnWidth(), H = Math.round(Math.max(230, Math.min(330, W * 0.55))), R = 14, T = 24, B = 44, narrow = W < 420;
     var all = [].concat.apply([], rows.map(function (row) { return row.y; }));
     var low = Math.min.apply(null, all), high = Math.max.apply(null, all);
     if (type === "bar") { low = Math.min(low, 0); high = Math.max(high, 0); }
     else if (low >= 0 && low <= high * 0.6) low = 0;
     var axis = scale(low, high);
-    var L = Math.max(44, 16 + 9.5 * Math.max.apply(null, axis.ticks.map(function (tick) { return format(tick).length; }))), plotW = W - L - R, plotH = H - T - B;
+    var L = Math.max(40, 14 + 8 * Math.max.apply(null, axis.ticks.map(function (tick) { return format(tick).length; }))), plotW = W - L - R, plotH = H - T - B;
     function py(value) { return T + plotH - (value - axis.low) / (axis.high - axis.low) * plotH; }
     function px(index) { return type === "bar" ? L + plotW / count * (index + 0.5) : count === 1 ? L + plotW / 2 : L + plotW * index / (count - 1); }
 
     var draw = svg("svg", { viewBox: "0 0 " + W + " " + H, class: "md-chart-svg", role: "presentation", focusable: "false" });
+    fit(draw, W, 0.8, 1.35);
     axis.ticks.forEach(function (tick) {
       var y = py(tick);
       draw.appendChild(svg("line", { x1: L, x2: W - R, y1: y, y2: y, class: tick === 0 ? "md-axis" : "md-grid" }));
       draw.appendChild(svg("text", { x: L - 8, y: y + 4, class: "md-tick", "text-anchor": "end", text: format(tick) }));
     });
-    var every = Math.max(1, Math.ceil(count / 10));
+    var every = Math.max(1, Math.ceil(count / Math.max(2, Math.floor(plotW / (narrow ? 54 : 64)))));
+    var cut = narrow ? 7 : 12;
     labels.forEach(function (label, index) {
       if (index % every) return;
-      draw.appendChild(svg("text", { x: px(index), y: H - B + 18, class: "md-tick", "text-anchor": "middle", text: label.length > 12 ? label.slice(0, 11) + "…" : label }));
+      draw.appendChild(svg("text", { x: px(index), y: H - B + 18, class: "md-tick", "text-anchor": "middle", text: label.length > cut ? label.slice(0, cut - 1) + "…" : label }));
     });
     draw.appendChild(svg("line", { x1: L, x2: W - R, y1: py(axis.low), y2: py(axis.low), class: "md-axis" }));
     var yLabel = clean(data.yLabel, 40), xLabel = clean(data.xLabel, 40);
@@ -168,9 +189,9 @@
       var fg = mark.tone ? " fg-" + mark.tone : "";
       grid.appendChild(el("div", { class: "md-stat" }, [
         icon ? el("div", { class: "md-stat-icon" + fg, text: icon[1] }) : null,
-        el("div", { class: "md-stat-value", text: cells[0].slice(0, 40) }),
-        cells[1] ? el("div", { class: "md-stat-label", text: cells[1].slice(0, 80) }) : null,
-        cells[2] ? el("span", { class: "md-badge tone-" + (mark.tone || "gray") + fg, text: cells[2].slice(0, 40) }) : null
+        rich("div", "md-stat-value", cells[0], 40),
+        cells[1] ? rich("div", "md-stat-label", cells[1], 80) : null,
+        cells[2] ? rich("span", "md-badge tone-" + (mark.tone || "gray") + fg, cells[2], 40) : null
       ]));
     });
     return grid.children.length ? section("md-statsbox", info, "", [grid]) : null;
@@ -188,7 +209,7 @@
       var percent = Math.max(0, Math.min(100, value / max * 100));
       list.appendChild(el("div", { class: "md-progress" }, [
         el("div", { class: "md-progress-head" }, [
-          el("span", { text: cells[0].slice(0, 120) }),
+          rich("span", "", cells[0], 120),
           el("span", { class: "muted", text: match[2] ? NUMBER.format(value) + " / " + NUMBER.format(max) : NUMBER.format(value) + "%" })
         ]),
         el("div", { class: "md-track" }, [shown(el("div", { class: "md-fill" + (mark.tone ? " fg-" + mark.tone : "") }), "--w", percent + "%")])
@@ -206,8 +227,8 @@
       list.appendChild(el("li", { class: "md-tl-item" }, [
         el("span", { class: "md-tl-n", text: String(index + 1) }),
         el("div", { class: "md-tl-body" }, [
-          el("div", { class: "md-tl-title", text: cells[0].slice(0, 120) }),
-          cells[1] ? el("div", { class: "md-tl-desc", text: cells[1].slice(0, 200) }) : null
+          rich("div", "md-tl-title", cells[0], 120),
+          cells[1] ? rich("div", "md-tl-desc", cells[1], 200) : null
         ])
       ]));
     });
@@ -221,8 +242,8 @@
     rows.forEach(function (row, index) {
       var mark = tagged(row), cells = parts(mark.text), tone = mark.tone || TONES[index % 4];
       grid.appendChild(el("div", { class: "md-tile tone-" + tone }, [
-        el("div", { class: "md-tile-title fg-" + tone, text: cells[0].slice(0, 80) }),
-        cells[1] ? el("div", { class: "md-tile-desc", text: cells[1].slice(0, 200) }) : null
+        rich("div", "md-tile-title fg-" + tone, cells[0], 80),
+        cells[1] ? rich("div", "md-tile-desc", cells[1], 200) : null
       ]));
     });
     return section("md-tilesbox", info, "", [grid]);
@@ -240,7 +261,7 @@
     var top = Math.max.apply(null, items.map(function (item) { return item.value; }));
     items.forEach(function (item) {
       list.appendChild(shown(el("div", { class: "md-funnel-bar tone-" + item.tone }, [
-        el("div", { class: "md-funnel-name", text: item.name }), el("div", { class: "md-funnel-value", text: item.text })
+        rich("div", "md-funnel-name", item.name, 80), rich("div", "md-funnel-value", item.text, 40)
       ]), "--w", (top > 0 ? Math.max(34, item.value / top * 100) : 100) + "%"));
     });
     return section("md-funnelbox", info, "", [list]);
@@ -257,9 +278,9 @@
     rows.forEach(function (row, index) {
       var boxes = row.split(/\s*\|\|\s*/).slice(0, 4).map(function (text) {
         var mark = tagged(text), cells = parts(mark.text), tone = mark.tone || TONES[index % 4];
-        if (!cells[1]) return el("div", { class: "md-step-box tone-" + tone, text: cells[0].slice(0, 160) });
+        if (!cells[1]) return rich("div", "md-step-box tone-" + tone, cells[0], 160);
         return el("div", { class: "md-step-box tone-" + tone }, [
-          el("div", { class: "md-step-title", text: cells[0].slice(0, 100) }), el("div", { class: "md-step-sub", text: cells[1].slice(0, 160) })]);
+          rich("div", "md-step-title", cells[0], 100), rich("div", "md-step-sub", cells[1], 160)]);
       });
       if (index) list.appendChild(arrow());
       list.appendChild(el("li", { class: "md-step" + (boxes.length > 1 ? " md-step-wide" : "") }, [el("div", { class: "md-step-row" }, boxes)]));
@@ -294,9 +315,9 @@
       var t = low < 0 ? value / limit : high > low ? (value - low) / (high - low) : 1;
       return t >= 0.7 ? "heat-g" : t >= 0.2 ? "heat-a" : t > -0.2 ? "heat-n" : t > -0.7 ? "heat-o" : "heat-r";
     }
-    var head = el("tr", {}, [el("th", {})].concat(cols.map(function (col) { return el("th", { text: col }); })));
+    var head = el("tr", {}, [el("th", {})].concat(cols.map(function (col) { return rich("th", "", col, 40); })));
     var body = el("tbody", {}, rows.map(function (row) {
-      return el("tr", {}, [el("th", { text: row.label })].concat(row.values.map(function (value) {
+      return el("tr", {}, [rich("th", "", row.label, 40)].concat(row.values.map(function (value) {
         return el("td", {}, [el("span", { class: "md-cell " + heat(value), text: fmt.format(value) })]);
       })));
     }));
@@ -315,7 +336,7 @@
       if (!name || !finite(task.start) || !finite(task.end) || task.end < task.start) return null;
       var left = Math.max(0, Math.min(100, (task.start - data.from) / span * 100)), width = Math.max(2, Math.min(100 - left, (task.end - task.start) / span * 100));
       var bar = shown(shown(el("div", { class: "md-gantt-bar fg-" + toneOf(task.tone, "blue"), title: name + ": " + label(task.start) + " → " + label(task.end) }), "--a", left + "%"), "--b", width + "%");
-      list.appendChild(el("div", { class: "md-gantt-task" }, [el("div", { class: "md-gantt-name", text: name }), el("div", { class: "md-track" }, [bar])]));
+      list.appendChild(el("div", { class: "md-gantt-task" }, [rich("div", "md-gantt-name", name, 80), el("div", { class: "md-track" }, [bar])]));
     }
     list.appendChild(el("div", { class: "md-gantt-axis muted" }, [el("span", { text: label(data.from) }), el("span", { text: label(data.to) })]));
     return section("md-ganttbox", clean(data.title, 120) || info, clean(data.note, 300), [list]);
@@ -327,6 +348,7 @@
     if (!data || !Array.isArray(data.items) || data.items.length < 1 || data.items.length > 80) return null;
     var W = finite(data.width) ? Math.max(200, Math.min(800, data.width)) : 480, H = finite(data.height) ? Math.max(100, Math.min(600, data.height)) : 320;
     var draw = svg("svg", { viewBox: "0 0 " + W + " " + H, class: "md-chart-svg md-diagram-svg", role: "presentation", focusable: "false" });
+    fit(draw, W, 0.9, 1.3);
     function pos(item, key) { var value = item[key]; return finite(value) && value >= -100 && value <= 1000 ? value : null; }
     function ok() { for (var k = 0; k < arguments.length; k++) if (arguments[k] === null) return false; return true; }
     var anchors = { start: "start", middle: "middle", end: "end" };

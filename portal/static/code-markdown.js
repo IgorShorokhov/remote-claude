@@ -119,4 +119,11 @@
     catch (e) { host.textContent = text; }
   };
   P.CodeMarkdown.math = math;
+  // Inline Markdown (bold, italics, code, links, formulas) inside a single line of a visual block; never any block syntax.
+  P.CodeMarkdown.inline = function (host, text) {
+    text = String(text);
+    try { inline(host, window.marked.Lexer.lexInline(text, Object.assign({}, window.marked.defaults, { gfm: true }))); }
+    catch (e) { host.textContent = text; }
+    return host;
+  };
 })();

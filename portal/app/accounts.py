@@ -38,6 +38,8 @@ SECTIONS = (
     ("memory", "Memory", "What Claude remembers about the account", ("memory",), ("/api/personal/memory",)),
     ("devices", "Computers", "Connects own computer and Chrome to Claude", ("devices",), ("/api/devices",)),
     ("chat", "Chat desktop", "The shared remote desktop with Claude's chat", ("chat",), (GATE,)),
+    ("rustvy", "Rustvy · OpenCode", "Both chat engines through the paid API, on the owner's key", ("rustvy", "rustvy-opencode"), ("/api/rustvy", "/api/rustvy-opencode")),
+    ("vpn", "VPN", "The server's VPN for Happ: subscription and setup steps", ("vpn",), ("/api/vpn",)),
 )
 OWNER_ONLY = (
     ("backup", "API Agent", "runs commands on the server"),
@@ -45,7 +47,6 @@ OWNER_ONLY = (
     ("browser", "Browser", "the server's own Chrome"),
     ("pc", "PC", "the owner's computer"),
     ("sync", "Sync", "the owner's file sync"),
-    ("vpn", "VPN", "the server's network"),
     ("access", "Access", "this page"),
 )
 GRANTABLE = tuple(s[0] for s in SECTIONS)
@@ -210,7 +211,7 @@ def build_router(roles) -> APIRouter:
             accounts.append(entry(change["email"], "user", None, off.get(change["email"], []), change))
         accounts.sort(key=lambda a: (not a["owner"], a["email"]))
         return {"accounts": accounts,
-                "sections": [{"id": s[0], "title": s[1], "about": s[2]} for s in SECTIONS if s[0] not in features.ALL or features.on(s[0])],
+                "sections": [{"id": s[0], "title": s[1], "about": s[2]} for s in SECTIONS if s[0] == "code" or features.on(s[0])],
                 "owner_only": [{"id": s[0], "title": s[1], "about": s[2]} for s in OWNER_ONLY if features.on(s[0])],
                 "bridge": {"installed": BRIDGE.exists(), "pending": waiting, "result": read_json(folder() / "result.json", None)},
                 "log": journal()}

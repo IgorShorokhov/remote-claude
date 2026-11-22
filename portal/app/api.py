@@ -366,7 +366,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         limit = uploads.RAW_MAX_BYTES
         declared = request.headers.get("content-length")
         if declared is not None and (not declared.isdigit() or int(declared) > limit):
-            raise HTTPException(413, "File is too large (max 100 MB)")
+            raise HTTPException(413, "File is too large (max 250 MB)")
         try:
             part, safe, fd = await asyncio.to_thread(uploads.begin, dir, name, config.PORTAL_ROOTS)
         except uploads.UploadError as e:
@@ -377,7 +377,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 async for chunk in request.stream():
                     size += len(chunk)
                     if size > limit:
-                        raise HTTPException(413, "File is too large (max 100 MB)")
+                        raise HTTPException(413, "File is too large (max 250 MB)")
                     await asyncio.to_thread(stream.write, chunk)
             if declared is not None and size != int(declared):
                 raise HTTPException(400, "Upload was interrupted")

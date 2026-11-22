@@ -13,13 +13,17 @@ import httpx
 
 from . import api_agent_tools as tools
 
-MAX_STEPS = 100
+# Without it the provider applied its own default (32 768 for Claude), and a big file written in one tool call was cut in half (19 Nov 2026).
+MAX_OUTPUT_TOKENS = 64_000
+CUT_CALL = ('Your reply hit the output limit and the arguments of this call were cut off, so it did not run. '
+            'Write a big file in several smaller steps: create it with the first part, then append the rest.')
 HISTORY_CHARS = 400_000
 OLD_RESULT_CHARS = 2_000
 KEEP_WHOLE_STEPS = 6
 THINKING_CHARS = 20_000
 RETRY_WAITS = (2, 6)
-EFFORTS = ('low', 'medium', 'high')
+# The provider honours all five levels; xhigh and max were missing here, so a chat asking for them lost the level silently.
+EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 RUNS: dict[str, 'Run'] = {}
 RUNS_LOCK = threading.Lock()
@@ -36,12 +40,15 @@ class Run:
         self.sid, self.turn_id = sid, turn_id
         self.cancel = threading.Event()
         self.step = 0
+        self.cut = False
         self.text = ''
         self.state = 'thinking'
         self.tool = ''
         self.started = time.time()
         self.workspace = None
         self.thread = None
+        self.inbox = []      # messages sent while the turn runs; the next model step reads them
+        self.closed = False  # the turn has stopped taking new messages
 
     def live(self):
         return {'running': self.thread is not None and self.thread.is_alive(), 'turn_id': self.turn_id, 'step': self.step,
@@ -63,28 +70,58 @@ def stop(sid):
     return True
 
 
+def remove(sid):
+    run = RUNS.get(sid)
+    if run is None:
+        return
+    stop(sid)
+    if run.thread is not None:
+        run.thread.join(timeout=10)
+    with RUNS_LOCK:
+        if RUNS.get(sid) is run:
+            del RUNS[sid]
+
+
 def history(rows):
     """OpenAI messages from the saved events: each model step with its tool calls, then their results. Old results are shortened
     and the oldest exchanges dropped so the history stays under HISTORY_CHARS."""
-    messages, step, last = [], None, None
+    # A message typed while a tool ran is saved between the call and its result; the provider needs it after the results.
+    messages, step, last, open_calls, held = [], None, None, set(), []
+
+    def release():
+        nonlocal step
+        if held:
+            messages.extend(held); held.clear(); step = None
+        open_calls.clear()
+
     for row in rows:
         kind, extra = row['kind'], row['extra']
         if kind == 'user':
-            messages.append({'role': 'user', 'content': row['text']}); step = None
+            if open_calls:
+                held.append({'role': 'user', 'content': row['text']})
+            else:
+                messages.append({'role': 'user', 'content': row['text']}); step = None
         elif kind in ('assistant', 'tool') and extra.get('step') is not None:
             key = (extra['step'], extra.get('turn'))
             if step is None or key != last:
+                release()
                 step = {'role': 'assistant', 'content': None}
                 messages.append(step); last = key
             if kind == 'assistant':
                 step['content'] = ((step['content'] or '') + row['text']).strip() or None
             else:
+                open_calls.add(extra['id'])
                 step.setdefault('tool_calls', []).append({'id': extra['id'], 'type': 'function',
                                                           'function': {'name': extra['name'], 'arguments': extra.get('raw') or '{}'}})
         elif kind == 'assistant':
+            release()
             messages.append({'role': 'assistant', 'content': row['text']}); step = None
         elif kind == 'tool_result' and extra.get('tool_id'):
             messages.append({'role': 'tool', 'tool_call_id': extra['tool_id'], 'content': row['text']})
+            open_calls.discard(extra['tool_id'])
+            if not open_calls:
+                release()
+    release()
     messages = paired(messages)
     return fit(messages)
 
@@ -130,6 +167,7 @@ def fit(messages):
 def stream(post, payload, run):
     """One model step. Returns (text, reasoning, tool_calls, usage). Raises ProviderError; retry=True only before any output arrived."""
     text, reasoning, calls, usage, got = '', '', {}, None, False
+    run.cut = False
     with post(payload) as response:
         code = response.status_code
         if code == 400:
@@ -154,6 +192,8 @@ def stream(post, payload, run):
                 raise ProviderError('The provider stopped the reply: ' + str(chunk['error'])[:300], retry=not got)
             usage = chunk.get('usage') or usage
             for choice in chunk.get('choices') or []:
+                if choice.get('finish_reason') == 'length':
+                    run.cut = True
                 delta = choice.get('delta') or {}
                 if delta.get('reasoning_content') or delta.get('reasoning'):
                     reasoning += delta.get('reasoning_content') or delta.get('reasoning') or ''
@@ -180,6 +220,7 @@ def whole(body, run):
     try:
         data = json.loads(body)
         message = data['choices'][0]['message']
+        run.cut = data['choices'][0].get('finish_reason') == 'length'
     except (ValueError, KeyError, IndexError, TypeError):
         raise ProviderError('The provider sent a reply in an unknown format.') from None
     calls = [{'id': c.get('id') or f'call_{run.step}_{n}', 'name': (c.get('function') or {}).get('name') or '',
@@ -192,9 +233,28 @@ def whole(body, run):
     return text, message.get('reasoning_content') or '', calls, data.get('usage')
 
 
+def add_message(sid, text):
+    """A message sent while the turn runs joins it before the model's next step, as typing into a running Code Web chat does.
+    The caller has saved it already. False when the turn has just ended: the caller starts a new one."""
+    with RUNS_LOCK:
+        run = RUNS.get(sid)
+        if run is None or run.closed or not running(sid):
+            return False
+        run.inbox.append(text)
+        return True
+
+
+def take_inbox(run, messages):
+    with RUNS_LOCK:
+        new, run.inbox = run.inbox, []
+    messages.extend({'role': 'user', 'content': text} for text in new)
+    return bool(new)
+
+
 def start(sid, turn_id, request, save, prompt, root, ask):
     """request: the turn's settings (model, effort, messages built from history). save(kind, text, extra) stores an event.
-    Returns the Run; refuses (None) when this chat already has one."""
+    root: the chat's folder, or a factory taking the cancel flag and returning a Workspace. Returns the Run; refuses (None)
+    when this chat already has one."""
     with RUNS_LOCK:
         if running(sid):
             return None
@@ -207,7 +267,8 @@ def start(sid, turn_id, request, save, prompt, root, ask):
 
 def work(run, request, save, prompt, root, ask):
     try:
-        ws = tools.Workspace(root, run.cancel)
+        # root is a folder for API Agent; Rustvy passes a factory, because an account other than the owner gets a confined one.
+        ws = root(run.cancel) if callable(root) else tools.Workspace(root, run.cancel)
     except OSError as error:
         save('assistant', f'API Agent could not open the chat folder ({error.strerror or error}). Nothing was run.', {'final': True, 'error': True})
         return
@@ -220,11 +281,13 @@ def work(run, request, save, prompt, root, ask):
                         [{'type': 'image_url', 'image_url': {'url': url}} for url in images]}
     effort = request.get('effort') if request.get('effort') in EFFORTS else None
     try:
-        while run.step < MAX_STEPS:
+        # No step limit (20 Nov 2026): a turn runs until the model answers without tools or the user presses Stop.
+        while True:
             run.step += 1
             run.text, run.state, run.tool = '', 'thinking', ''
-            payload = {'model': request['model'], 'messages': messages, 'tools': tools.TOOLS, 'stream': True,
-                       'stream_options': {'include_usage': True}}
+            take_inbox(run, messages)
+            payload = {'model': request['model'], 'messages': messages, 'tools': tools.tools_for(ws), 'stream': True,
+                       'stream_options': {'include_usage': True}, 'max_tokens': MAX_OUTPUT_TOKENS}
             if effort:
                 payload['reasoning_effort'] = effort
             text, reasoning, calls, usage = step_with_retry(run, request['post'], payload)
@@ -236,6 +299,13 @@ def work(run, request, save, prompt, root, ask):
             if text.strip():
                 save('assistant', text, {**marks, 'final': not calls})
             if not calls:
+                with RUNS_LOCK:
+                    more = bool(run.inbox)
+                    run.closed = not more
+                if more:
+                    # A message arrived while the model was answering: the turn goes on with it instead of leaving it unanswered.
+                    messages.append({'role': 'assistant', 'content': text or None})
+                    continue
                 if not text.strip():
                     save('assistant', 'The model ended its turn without an answer.', {'final': True})
                 return
@@ -252,7 +322,7 @@ def work(run, request, save, prompt, root, ask):
                                   'args': tools.summary(args) if isinstance(args, dict) else ''})
                 run.state, run.tool = 'tool', call['name']
                 try:
-                    result = tools.run(ws, call['name'], call['arguments'], ask)
+                    result = tools.Result(CUT_CALL, error=True) if run.cut and not args else tools.run(ws, call['name'], call['arguments'], ask)
                 except tools.Stopped:
                     save('tool_result', 'Stopped by the user.', {'tool_id': call['id'], 'error': True})
                     raise
@@ -265,7 +335,6 @@ def work(run, request, save, prompt, root, ask):
             if shown:
                 messages.append({'role': 'user', 'content': [{'type': 'text', 'text': 'Pictures from read_file:'}] +
                                  [{'type': 'image_url', 'image_url': {'url': img['url']}} for img in shown]})
-        save('assistant', f'Stopped after {MAX_STEPS} steps. Send a message to continue.', {'final': True})
     except tools.Stopped:
         if run.text.strip():
             save('assistant', run.text, {'step': run.step, 'turn': turn})
@@ -277,6 +346,8 @@ def work(run, request, save, prompt, root, ask):
     except Exception as error:  # the turn must always end with a visible line, never a silent stop
         save('assistant', f'API Agent stopped on an internal error ({type(error).__name__}). Nothing was repeated.', {'final': True, 'error': True})
     finally:
+        with RUNS_LOCK:
+            run.closed = True
         run.state, run.text, run.tool = 'idle', '', ''
         run.workspace = None
 
@@ -289,6 +360,9 @@ def step_with_retry(run, post, payload):
             retry = isinstance(error, httpx.HTTPError) or error.retry
             if isinstance(error, ProviderError) and 'refused' in str(error) and 'reasoning_effort' in payload:
                 payload = {k: v for k, v in payload.items() if k != 'reasoning_effort'}  # a model without effort levels
+                continue
+            if isinstance(error, ProviderError) and 'refused' in str(error) and 'max_tokens' in str(error) and 'max_tokens' in payload:
+                payload = {k: v for k, v in payload.items() if k != 'max_tokens'}  # a model with a lower output ceiling
                 continue
             if not retry or wait is None or run.text:
                 raise error if isinstance(error, ProviderError) else ProviderError('The connection to the provider broke.') from None

@@ -2,6 +2,7 @@
   var P = window.Portal;
   var ALL = [
     ["code", "Code Web"],
+    ["rustvy", "Rustvy · OpenCode"],
     ["backup", "API Agent"],
     ["console", "Console"],
     ["prompts", "Prompts"],
@@ -14,8 +15,11 @@
     ["pc", "PC"],
     ["sync", "Sync"],
     ["vpn", "VPN"],
-    ["access", "Access"]
+    ["access", "Access"],
+    ["settings", "Settings"]
   ];
+  // These open inside Settings (static/settings.js) instead of having their own entry in the menu.
+  var IN_SETTINGS = ["instructions", "memory", "devices", "access", "sync", "vpn"];
   var tabsEl = document.getElementById("tabs");
   var panel = document.getElementById("panel");
   var allowed = [];
@@ -24,6 +28,11 @@
 
   function show(id) {
     if (allowed.indexOf(id) < 0) return;
+    if (IN_SETTINGS.indexOf(id) >= 0) {
+      if (allowed.indexOf("settings") < 0) return;
+      P.settingsPage = id;
+      id = "settings";
+    }
     var key = id === "console" ? "code" : id;
     var old = current === "console" ? "code" : current;
     if (old && old !== key && P.tabs[old] && P.tabs[old].onHide) P.tabs[old].onHide();
@@ -39,6 +48,9 @@
       b.setAttribute("aria-selected", b.dataset.id === id ? "true" : "false");
     });
     current = id;
+    P.currentTab = key;
+    window.dispatchEvent(new Event("portal-tab"));
+    try { localStorage.setItem("portal-last-tab", id); } catch (e) {}
     if (P.shell) P.shell.activate(id, sections[key]);
     if (P.tabs[key] && P.tabs[key].onShow) P.tabs[key].onShow();
     try { history.replaceState(null, "", "#" + id); } catch (e) {}
@@ -54,18 +66,24 @@
     P.features = me.features || null;
     if (allowed.indexOf("code") >= 0 && me.role === "admin" && (!P.features || P.features.indexOf("console") >= 0)) allowed.push("console");
     if (P.embedded) allowed = allowed.filter(function (id) { return id === "code"; });
+    P.allowedTabs = allowed;
     ALL.forEach(function (t) {
-      if (allowed.indexOf(t[0]) < 0) return;
+      if (allowed.indexOf(t[0]) < 0 || IN_SETTINGS.indexOf(t[0]) >= 0) return;
       var b = P.el("button", { class: "tab", type: "button", role: "tab", "aria-label": t[1], "data-id": t[0], text: t[1] });
       b.addEventListener("click", function () { show(t[0]); });
       tabsEl.appendChild(b);
     });
+    // The address bar decides: opening /#rustvy must land on Rustvy, not fall back to Code Web every time. Without a hash the
+    // tab this account used last opens, so the portal returns to where the work was instead of always to Code Web.
     var want = location.hash.slice(1);
-    show(allowed.indexOf("code") >= 0 ? "code" : allowed.indexOf(want) >= 0 ? want : allowed[0]);
+    if (want === "rustvy-opencode") want = "rustvy";
+    if (!want) { try { want = localStorage.getItem("portal-last-tab") || ""; } catch (e) { want = ""; } }
+    show(allowed.indexOf(want) >= 0 ? want : allowed.indexOf("code") >= 0 ? "code" : allowed[0]);
   }
 
   window.addEventListener("hashchange", function () {
     var want = location.hash.slice(1);
+    if (want === "rustvy-opencode") want = "rustvy";
     if (want !== current && allowed.indexOf(want) >= 0) show(want);
   });
 

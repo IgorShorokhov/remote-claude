@@ -35,6 +35,21 @@ async def key(name, value, literal=False):
     await asyncio.sleep(.12)
 
 
+MORE_ROW = re.compile(r'^[ \t\xa0]*❯[ \t\xa0]*[▸▾][ \t\xa0]*More models', re.M)
+
+
+async def read_picker(name, direction='Down'):
+    # Claude Code 2.1.323 put a "More models" row between the models and the effort line. With the cursor on it the footer
+    # loses "s to use this session only" and the effort line, so the screen no longer parses. That row is not a model: the
+    # cursor is moved on in the direction of travel until it stands on a real one.
+    for _ in range(3):
+        screen = await capture(name)
+        if not MORE_ROW.search(screen):
+            return parse_picker(screen)
+        await key(name, direction)
+    raise TmuxError(409, 'Model menu stuck on the More models row; check the console')
+
+
 async def menu(name):
     if not idle(await capture(name)):
         raise TmuxError(409, 'Claude must be idle with an empty prompt; open the console')
@@ -42,7 +57,7 @@ async def menu(name):
     await key(name, 'Enter')
     for _ in range(16):
         try:
-            return parse_picker(await capture(name))
+            return await read_picker(name)
         except TmuxError:
             await asyncio.sleep(.12)
     if 'Select model' in await capture(name):
@@ -114,7 +129,7 @@ async def complete_menu(name, data):
                 break
             visited.add(data['selected'])
             await key(name, direction)
-            data = parse_picker(await capture(name))
+            data = await read_picker(name, direction)
             rows.update((row['position'], row) for row in data['models'])
             total = max(total, data['total'])
         else:
@@ -124,8 +139,9 @@ async def complete_menu(name, data):
             break
         current = next(row['position'] for row in data['models'] if row['id'] == data['selected'])
         target = next(position for position, row in rows.items() if row['id'] == original)
-        await key(name, 'Up' if current > target else 'Down')
-        data = parse_picker(await capture(name))
+        step = 'Up' if current > target else 'Down'
+        await key(name, step)
+        data = await read_picker(name, step)
     if data['selected'] != original or data['checked'] != checked:
         raise TmuxError(409, 'Model menu changed during readback; retry')
     if total > 30 or sorted(rows) != list(range(1, total + 1)):
@@ -177,7 +193,7 @@ async def operate(name, model=None, effort=None):
                         break
                     last = data['selected']
                     await key(name, direction)
-                    data = parse_picker(await capture(name))
+                    data = await read_picker(name, direction)
                     target = next((row for row in data['models'] if row['id'] == model), None)
             if target is None:
                 raise TmuxError(409, f'{models.label(model)} is not in this Claude menu; update Claude Code')
@@ -192,8 +208,9 @@ async def operate(name, model=None, effort=None):
                 if data['selected'] == model:
                     break
                 current = next(row['position'] for row in data['models'] if row['id'] == data['selected'])
-                await key(name, 'Down' if current < target['position'] else 'Up')
-                data = parse_picker(await capture(name))
+                step = 'Down' if current < target['position'] else 'Up'
+                await key(name, step)
+                data = await read_picker(name, step)
             if data['selected'] != model:
                 raise TmuxError(409, 'Claude did not select the model')
             adjust_effort = effort is not None and data['effort'] is not None
@@ -203,10 +220,10 @@ async def operate(name, model=None, effort=None):
                     if data['effort'] == 'low':
                         break
                     await key(name, 'Left')
-                    data = parse_picker(await capture(name))
+                    data = await read_picker(name)
                 for _ in range(('low', 'medium', 'high', 'xhigh', 'max').index(effort)):
                     await key(name, 'Right')
-            data = parse_picker(await capture(name))
+            data = await read_picker(name)
             if data['selected'] != model or data['effort'] != effort:
                 raise TmuxError(409, 'Claude rejected the effort level')
             await key(name, 's')

@@ -112,11 +112,14 @@ html.navigation-expanded body{grid-template-columns:var(--sidebar-width) minmax(
 .tools-group .tools-code-actions>.row{display:none}
 :fullscreen .tools-shell{top:0;left:auto;right:0}
 @media(max-width:768px){
- html{--sidebar-width:min(320px,calc(100vw - 56px))}
+ html{--sidebar-width:min(320px,calc(100vw - 56px));--nav-base:-100%}
+ html.navigation-expanded{--nav-base:0%}
  body,html.navigation-expanded body{grid-template-columns:0 minmax(0,1fr);grid-template-rows:36px minmax(0,1fr)}
- .navigation{position:fixed;left:0;top:0;bottom:auto;height:var(--portal-height);max-width:100%;border:0;transform:translateX(-100%);transition:transform .18s ease;visibility:visible}
+ .navigation{position:fixed;left:0;top:0;bottom:auto;height:var(--portal-height);max-width:100%;border:0;transform:translateX(calc(var(--nav-base) + var(--nav-shift,0px)));transition:transform .18s ease;visibility:visible}
  .navigation:not(:where(.navigation-expanded *)){pointer-events:none}
- .navigation-expanded .navigation{transform:translateX(0);pointer-events:auto}
+ .navigation-expanded .navigation{pointer-events:auto}
+ /* While the finger holds the drawer it tracks the pointer exactly: no easing, and the dimmer follows the same ratio. */
+ html.nav-dragging .navigation,html.nav-dragging #navigation-backdrop{transition:none}
  #navigation-backdrop:not([hidden]){display:block;position:fixed;inset:0;border:0;background:#0008;z-index:55}
  .navigation-head{padding:14px 12px;min-height:76px;gap:8px}
  .navigation-head strong{font-size:15px}
@@ -182,4 +185,5 @@ html .mobile-text-panel:focus-within,html .mobile-text-field:focus,html .code .d
 .code .model-panel.viewport-menu{position:fixed;right:auto;bottom:auto;box-sizing:border-box;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
 .code .model-panel.viewport-menu>*{flex-shrink:0;min-width:0}
 .code .model-panel.viewport-menu .model-status,.code .model-panel.viewport-menu .effort-note{overflow-wrap:anywhere;max-width:100%}
+.code .model-panel .engine-note{display:block;font-size:11px;line-height:1.45;color:var(--muted)}
 html select option,html select optgroup{background:var(--card);color:var(--text)}

@@ -116,10 +116,11 @@ def get_chat(db, sid):
 
 
 @contextmanager
-def chat_lock(sid):
+def chat_lock(sid, joining=False):
+    """joining: a new message may come while the turn runs (it joins the turn); settings and deletion may not."""
     with database() as db:
         get_chat(db, sid)
-    if api_agent_run.running(sid):
+    if not joining and api_agent_run.running(sid):
         raise HTTPException(409, 'This API Agent chat is already running a task')
     fd = os.open(state_dir() / (sid + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -141,7 +142,7 @@ def event(db, sid, kind, text, client_id=None, extra=None):
 PAGE_ITEMS = 200
 OUTBOX_ROOT = 'work/api-agent'  # under ~/work: the portal service may write there (decision 227)
 ATTACH_FOLDER = 'attachments'
-UPLOAD_MAX = 50 * 1024 * 1024
+UPLOAD_MAX = 250 * 1024 * 1024
 
 
 def outbox_path(sid):
@@ -394,6 +395,8 @@ def page_items(rows, busy):
             item.pop('text')
         elif r['kind'] == 'tool_result':
             item.update({'tool_id': extra.get('tool_id', ''), 'error': bool(extra.get('error'))})
+        elif r['kind'] in ('turn_error', 'turn_unanswered') and extra.get('reason'):
+            item['reason'] = str(extra['reason'])[:600]
         items.append(item)
     # A turn cut by a portal restart: its question has no final answer and no turn is running.
     if not busy:
@@ -457,11 +460,22 @@ def vendor(model):
 
 
 def model_label(model):
-    """'anthropic/claude-opus-5' -> 'Claude Opus 5', 'openai/gpt-5.6-luna' -> 'GPT-5.6 Luna', 'deepseek-v4.1-flash' -> 'DeepSeek V4.1 Flash'."""
+    """'anthropic/claude-opus-5' -> 'Claude Opus 5', 'openai/gpt-5.6-luna' -> 'GPT-5.6 Luna', 'deepseek-v4.1-flash' -> 'DeepSeek V4.1 Flash'.
+
+    A version split across dashes ('claude-opus-5-5', 'claude-fable-5-1') reads as one dotted number: a short number word after
+    another number word is joined, so the picker says 'Claude Opus 5.5' and not 'Claude Opus 5 5'. A build or date number
+    ('flash-1017', 'gpt-4-0613') stays separate on purpose.
+    """
     name = model.split('/', 1)[-1].split(':', 1)[0]
     words = name.split('-')
-    out = []
+    merged = []
     for word in words:
+        if merged and word.isdigit() and len(word) <= 2 and merged[-1].replace('.', '').isdigit():
+            merged[-1] += '.' + word
+        else:
+            merged.append(word)
+    out = []
+    for word in merged:
         low = word.lower()
         if low in WORDS:
             out.append(WORDS[low])
@@ -574,7 +588,7 @@ def build_router():
             raise HTTPException(error.status, error.detail) from None
         declared = request.headers.get('content-length')
         if declared is not None and (not declared.isdigit() or int(declared) > UPLOAD_MAX):
-            raise HTTPException(413, 'File is too large (max 50 MB)')
+            raise HTTPException(413, 'File is too large (max 250 MB)')
         proc = await asyncio.create_subprocess_exec(
             *shell_argv('bash -c ' + shlex.quote(attachment_script(sid, safe))), env=shell_env(),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
@@ -583,7 +597,7 @@ def build_router():
             async for chunk in request.stream():
                 size += len(chunk)
                 if size > UPLOAD_MAX:
-                    raise HTTPException(413, 'File is too large (max 50 MB)')
+                    raise HTTPException(413, 'File is too large (max 250 MB)')
                 proc.stdin.write(chunk)
                 await proc.stdin.drain()
             proc.stdin.close()
@@ -597,7 +611,7 @@ def build_router():
                 await proc.wait()
         path = out.decode('utf-8', 'replace').strip()
         if code == 3:
-            raise HTTPException(413, 'File is too large (max 50 MB)')
+            raise HTTPException(413, 'File is too large (max 250 MB)')
         if code != 0 or not path.startswith('/') or '\n' in path or not outbox.valid_name(path.rsplit('/', 1)[-1]):
             raise HTTPException(502, 'The agent machine did not save the file')
         return {'path': path, 'name': path.rsplit('/', 1)[-1], 'size': size}
@@ -668,6 +682,7 @@ def build_router():
 
     @router.delete('/chats/{sid}')
     def delete(sid: str):
+        api_agent_run.remove(sid)
         with chat_lock(sid), database() as db:
             db.execute('DELETE FROM events WHERE sid=?', (sid,))
             db.execute('DELETE FROM chats WHERE id=?', (sid,))
@@ -710,7 +725,7 @@ def build_router():
             raise HTTPException(503, 'provider not connected · no key set')
         if not body.model:
             raise HTTPException(422, 'Choose a model before sending')
-        with chat_lock(sid):
+        with chat_lock(sid, joining=True):
             with database() as db:
                 saved = get_chat(db, sid)
                 if not saved['model_selected'] or not saved['model'] or saved['model'] != body.model:
@@ -725,6 +740,10 @@ def build_router():
                 if client_id and db.execute('SELECT 1 FROM events WHERE sid=? AND client_id=?', (sid, client_id)).fetchone():
                     raise HTTPException(409, 'The message was already sent; check the history, no automatic retry')
                 event(db, sid, 'user', text, client_id)
+            # A message sent while the chat works joins the running turn; the model reads it before its next step.
+            if api_agent_run.running(sid) and api_agent_run.add_message(sid, text):
+                return {'ok': True, 'started': False, 'joined': True}
+            with database() as db:
                 db.execute('UPDATE chats SET model=?,effort=? WHERE id=?', (body.model, effort, sid))
                 if saved['title'] in DEFAULT_TITLES:
                     db.execute('UPDATE chats SET title=? WHERE id=?', (short_title(text), sid))
@@ -787,7 +806,7 @@ def build_router():
         if code == 3:
             raise HTTPException(404, 'File not found or not allowed')
         if code == 5 or len(data) > outbox.MAX_BYTES:
-            raise HTTPException(413, 'File is over 50 MB and cannot be downloaded here')
+            raise HTTPException(413, 'File is over 250 MB and cannot be downloaded here')
         if code != 0:
             raise HTTPException(502, 'The agent machine could not return the file')
         return Response(data, media_type='application/octet-stream', headers=outbox.headers(name, len(data)))

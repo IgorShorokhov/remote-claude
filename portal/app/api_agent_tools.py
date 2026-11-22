@@ -8,10 +8,12 @@ A tool returns text for the model; read_file of a picture also returns the pictu
 import base64
 import fnmatch
 import html
+import ipaddress
 import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import shutil
 import tempfile
@@ -19,6 +21,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -101,19 +104,31 @@ def folder(path: Path) -> Path:
 
 
 class Workspace:
-    """One chat's folder, its remembered working folder and the command running in it (so Stop can end it)."""
+    """One chat's folder, its remembered working folder and the command running in it (so Stop can end it).
 
-    def __init__(self, root: Path, cancel: threading.Event, via=None):
+    confined is for an account other than the owner (Rustvy): every command would run as the server's own user, with the owner's
+    files, keys and sessions in reach, so such an account gets no commands at all, its file tools see only its chat folder,
+    and web_fetch reaches only public addresses."""
+
+    def __init__(self, root: Path, cancel: threading.Event, via=None, confined=False):
         self.root = root
         self.cwd = root
         self.cancel = cancel
         self.via = via or os.environ.get('PORTAL_API_AGENT_EXEC', 'tmux')
+        self.confined = confined
         self.job = None
         folder(root)
 
     def path(self, value):
-        target = Path(os.path.expanduser(str(value)))
-        return target if target.is_absolute() else self.cwd / target
+        if not self.confined:
+            target = Path(os.path.expanduser(str(value)))
+            return target if target.is_absolute() else self.cwd / target
+        target = Path(str(value))
+        real = os.path.realpath(target if target.is_absolute() else self.cwd / target)
+        base = os.path.realpath(self.root)
+        if real != base and not real.startswith(base + os.sep):
+            raise OSError(f'{value} is outside this chat folder; only files in {self.root} can be used')
+        return Path(real)
 
     def kill(self):
         job = self.job
@@ -129,6 +144,8 @@ class Workspace:
 
     def run(self, script, timeout, data=b''):
         """Runs a bash script outside the portal's sandbox; returns (output bytes, exit code or None on timeout). Raises Stopped."""
+        if self.confined:
+            raise OSError('commands are not available to this account')
         job = folder(self.root.parent / '.jobs' / ('aj-' + uuid.uuid4().hex[:12]))  # next to the chat folders, writable by the portal
         (job / 'job.sh').write_text(script)
         (job / 'in').write_bytes(data)
@@ -224,7 +241,16 @@ def read_file(ws, path, offset=1, limit=READ_LINES):
 
 
 def put(ws, target, data: bytes):
-    """Writes a file through the runner: the portal itself may not write outside its own folders."""
+    """Writes a file through the runner: the portal itself may not write outside its own folders. A confined account's chat
+    folder is one of the portal's own, so its files are written directly."""
+    if ws.confined:
+        folder(target.parent)
+        temp = target.with_name(f'.{target.name}.{uuid.uuid4().hex[:8]}')
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+        os.replace(temp, target)
+        return
     out, code = ws.run(f'mkdir -p {quote(str(target.parent))} && cat > {quote(str(target))}\n', 60, data)
     if code != 0:
         raise OSError(out.decode('utf-8', 'replace').strip() or f'could not write {target}')
@@ -262,6 +288,8 @@ def glob(ws, pattern, path=None):
     base = ws.path(path) if path else ws.cwd
     if not base.is_dir():
         return Result(f'Not a folder: {base}', error=True)
+    if ws.confined and '..' in Path(pattern).parts:
+        return Result('The pattern may not leave the chat folder.', error=True)
     try:
         found = [p for p in base.glob(pattern) if p.is_file() and not SKIP_DIRS.intersection(p.relative_to(base).parts)]
     except (ValueError, NotImplementedError) as error:
@@ -307,11 +335,31 @@ def page_text(body: str) -> str:
     return re.sub(r'\n\s*\n+', '\n\n', re.sub(r'[ \t\r\f\v]+', ' ', body)).strip()
 
 
+def public(url):
+    """True when every address the host name resolves to is on the public internet (not this server, not a private network)."""
+    host = urlsplit(url).hostname
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError:
+        return False
+    return bool(infos) and all(ipaddress.ip_address(info[4][0].split('%')[0]).is_global for info in infos)
+
+
 def web_fetch(ws, url):
     if not re.match(r'https?://', url or ''):
         return Result('Only http and https addresses.', error=True)
+
+    def guard(request):
+        # Checked for every hop, so a public page cannot redirect a confined account onto this server's own services.
+        if ws.confined and not public(str(request.url)):
+            raise httpx.RequestError('not a public address', request=request)
+    if ws.confined and not public(url):
+        return Result(f'Could not fetch {url}: only public internet addresses.', error=True)
     try:
-        with httpx.Client(timeout=30, follow_redirects=True, headers={'User-Agent': 'Mozilla/5.0 (portal API Agent)'}) as client, \
+        with httpx.Client(timeout=30, follow_redirects=True, headers={'User-Agent': 'Mozilla/5.0 (portal API Agent)'},
+                          event_hooks={'request': [guard]}) as client, \
                 client.stream('GET', url) as response:
             data = b''
             for chunk in response.iter_bytes():
@@ -356,6 +404,11 @@ HANDLERS = {'bash': bash, 'read_file': read_file, 'write_file': write_file, 'edi
 SUMMARY_KEYS = ('command', 'path', 'pattern', 'url', 'query', 'name')
 
 
+def tools_for(ws):
+    """The tool list the model is offered: a confined account is never told about a shell it cannot use."""
+    return [t for t in TOOLS if not (ws.confined and t['function']['name'] == 'bash')]
+
+
 def summary(args: dict) -> str:
     """The line shown on the tool card, like Code Web shows a command or a file path."""
     for key in SUMMARY_KEYS:
@@ -365,6 +418,8 @@ def summary(args: dict) -> str:
 
 
 def run(ws, name, raw_args, ask=None):
+    if ws.confined and name == 'bash':
+        return Result('Commands are not available to this account.', error=True)
     if name not in HANDLERS:
         return Result(f'Unknown tool {name}. Tools: ' + ', '.join(HANDLERS), error=True)
     try:

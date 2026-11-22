@@ -64,8 +64,13 @@ def health():
         connection.close()
 
 
+# The lock pins wheels built for Python 3.12. A server whose system Python is newer (Ubuntu 26.04 has 3.14) points SPEECH_PYTHON
+# at a separate 3.12, for example one installed by uv into /opt/agent-speech/python.
+PYTHON = os.environ.get('SPEECH_PYTHON', '/usr/bin/python3')
+
+
 def install(source):
-    if subprocess.check_output(['/usr/bin/python3','-c','import sys;print("%d.%d" % sys.version_info[:2])'],text=True).strip() != '3.12':
+    if subprocess.check_output([PYTHON,'-c','import sys;print("%d.%d" % sys.version_info[:2])'],text=True).strip() != '3.12':
         raise RuntimeError('Speech lock requires VPS Python 3.12')
     ROOT.mkdir(mode=0o755, exist_ok=True)
     lock = source / 'speech' / 'requirements.lock'
@@ -73,7 +78,7 @@ def install(source):
     venv = ROOT / ('venv-' + version)
     marker = venv / '.complete'
     if not marker.exists():
-        run(['/usr/bin/python3','-m','venv',str(venv)])
+        run([PYTHON,'-m','venv',str(venv)])
         run([str(venv/'bin/pip'),'install','--disable-pip-version-check','--require-hashes','--only-binary=:all:','-r',str(lock)])
         run([str(venv/'bin/pip'),'check'])
         marker.write_text(version + '\n')

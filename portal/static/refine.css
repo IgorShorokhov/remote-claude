@@ -113,6 +113,7 @@ html .code .model-toggle::after{content:"";display:inline-block;flex:none;width:
  html .code .code-dialogue .dialogue-composer{padding:10px 10px 8px 12px;border-radius:24px}
  html .code .code-dialogue .dialogue-actions{flex-wrap:nowrap;gap:2px;margin-top:6px}
  html .code .code-dialogue .dialogue-actions>.dialogue-attach{order:1}
+ html .code .code-dialogue .dialogue-actions>.dialogue-resume{order:1;align-self:center}
  html .code .code-dialogue .dialogue-actions>.dialogue-usage-btn{order:2}
  html .code .code-dialogue .dialogue-actions>.model-bar{order:3;flex:1 1 auto;min-width:0;width:auto;margin:0;padding:0 2px;justify-content:flex-end}
  html .code .code-dialogue .dialogue-actions>.dialogue-mic{order:4}
@@ -127,3 +128,72 @@ html .code .model-toggle::after{content:"";display:inline-block;flex:none;width:
 }
 html .mode-actions{list-style:none;padding-left:0}
 @media(max-width:768px),(pointer:coarse){html .navigation #tabs .tab,html #navigation-other>summary,html .navigation .code-side>.row .btn{min-height:44px}}
+/* The one connection indicator in the top bar (static/status.js). */
+.conn{margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;color:var(--muted);white-space:nowrap}
+.conn-trigger{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:50%;background:transparent;color:inherit;cursor:pointer}
+.conn-trigger:hover,.conn-trigger[aria-expanded=true]{background:var(--soft)}
+.conn-trigger:focus-visible{outline:1px solid var(--muted);outline-offset:2px}
+.conn-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#3fa66b}
+.conn-text{display:none}
+.conn-details{position:fixed;z-index:1100;box-sizing:border-box;padding:12px 14px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--text);font-size:12px;line-height:1.5;box-shadow:0 8px 28px #0005;overflow-wrap:anywhere}
+.conn-details[hidden]{display:none}
+.conn-details p{margin:0;white-space:normal}
+.conn-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.conn-actions:empty{display:none}
+.conn-action{min-height:28px;padding:3px 8px;border:1px solid var(--line-strong);border-radius:999px;background:var(--card);color:var(--text);font:inherit;font-size:11px;cursor:pointer;white-space:nowrap}
+.conn-action:hover{background:var(--soft)}
+.conn[data-level=info] .conn-dot{background:var(--muted)}
+.conn[data-busy] .conn-dot{animation:conn-pulse 1.2s ease-in-out infinite}
+.conn[data-level=warn] .conn-dot{background:#d9a334}
+.conn[data-level=error] .conn-dot{background:#d9534f}
+@keyframes conn-pulse{50%{opacity:.35}}
+@media(prefers-reduced-motion:reduce){.conn[data-busy] .conn-dot{animation:none}}
+@media(max-width:768px),(pointer:coarse){.conn-trigger{width:36px;height:36px}.conn-action{min-height:32px}}
+
+/* The model chip is two grips, not one label: the model on the left, the reasoning level on the right. Each half answers
+   to a vertical drag and to the wheel by walking its own menu, so the halves read as things you can grab. */
+html .code .model-toggle .model-chip-model,html .code .model-toggle .model-chip-effort{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html .code .model-toggle .model-chip-sep{flex:none;opacity:.6}
+html .code .model-toggle .model-chip-effort{touch-action:none;flex:none}
+html .code .model-toggle .model-chip-effort.model-chip-empty{flex:none;width:2ch;opacity:.45;cursor:ew-resize}
+html .code .model-toggle:not(:disabled) .model-chip-effort{cursor:ns-resize}
+html .code .model-toggle.model-chip-dragging{background:var(--soft);color:var(--text)}
+html .code .model-toggle .model-chip-active{color:var(--accent)}
+@media(max-width:768px),(pointer:coarse){
+ html .code .model-toggle .model-chip-effort.model-chip-empty{width:4ch}
+}
+
+/* A message waiting for the agent: one quiet line above the field, with a way back out. */
+html .code .dialogue-deferred{display:flex;align-items:center;gap:8px;margin-bottom:6px;padding:5px 10px;border:1px dashed var(--line);border-radius:var(--r-md);background:var(--soft);font-size:12px;line-height:1.4}
+html .code .dialogue-deferred[hidden]{display:none}
+/* The phone composer is one wrapping flex row: the queued-message line takes a whole line of its own above the field. */
+.dlg-touch .dialogue-composer .dialogue-deferred{flex-basis:100%}
+html .code .dialogue-deferred-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+html .code .dialogue-deferred-mark{flex:none;opacity:.7}
+html .code .dialogue-deferred-cancel{flex:none;min-height:28px;padding:2px 10px;font-size:11px;border-radius:999px}
+html .code .dialogue-send.send-deferred{box-shadow:0 0 0 2px var(--ring)}
+html .code .dialogue-send.send-holding{transform:scale(.94)}
+@media(max-width:768px),(pointer:coarse){
+ html .code .dialogue-deferred{margin:0 0 6px;font-size:12px;padding:6px 10px}
+ html .code .dialogue-deferred-cancel{min-height:32px}
+}
+
+/* The drawer under the finger: it tracks the pointer, and the dimmer follows the same ratio. */
+html.nav-dragging{cursor:grabbing}
+
+/* Drawer drag: no blur behind the dimmer and a layer of its own for the drawer while the finger holds it. */
+@media(max-width:768px){
+ html.nav-dragging #navigation-backdrop{-webkit-backdrop-filter:none;backdrop-filter:none}
+ html.nav-dragging .navigation{will-change:transform}
+}
+/* Narrow phone composer: the model chip gets its own row above the buttons instead of being squeezed between them. */
+@media(max-width:480px){
+ html .code .code-dialogue .dialogue-actions{flex-wrap:wrap;row-gap:2px}
+ html .code .code-dialogue .dialogue-actions>.model-bar{order:0;flex:1 0 100%;justify-content:flex-start;padding:0}
+ html .code .model-toggle{min-height:32px;max-width:100%}
+ html .code .code-dialogue .dialogue-actions>.dialogue-attach,html .code .code-dialogue .dialogue-actions>.dialogue-usage-btn{order:1}
+ html .code .code-dialogue .dialogue-actions>.dialogue-resume{order:1;margin-right:auto}
+ html .code .code-dialogue .dialogue-actions>.dialogue-usage-btn{margin-right:auto}
+ html .code .code-dialogue .dialogue-actions>.dialogue-mic{order:4;margin-left:auto}
+}
+html .code .model-toggle.model-chip-pending .model-chip-effort{opacity:.75}

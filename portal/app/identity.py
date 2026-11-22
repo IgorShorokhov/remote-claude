@@ -75,6 +75,10 @@ PC_MCP = "/opt/agent-portal/app/app/pc_mcp.py"
 # Without a rule the portal would ask before every click. The extension has its own switch and scope; running JavaScript in signed-in
 # pages stays behind a question. Every account works on its own computers the way the owner works over SSH: no question per command.
 BROWSER_PERMISSIONS = {"allow": ["mcp__laptop-browser", "mcp__laptop-pc"], "ask": ["mcp__laptop-browser__browser_eval"]}
+# The owner's chats run without confirmation prompts (decision 243). The deny rules for secrets live in the managed settings
+# (/etc/claude-code/managed-settings.json, infra/42-claude-code.sh), which outrank these, so they still hold. Guests keep BROWSER_PERMISSIONS.
+OWNER_PERMISSIONS = {"allow": ["Bash", "Read", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
+                               "mcp__laptop-browser", "mcp__laptop-pc", *OWNER_CONNECTORS]}
 
 
 def mcp_config(uid: str | None = None) -> str:
@@ -87,7 +91,7 @@ def mcp_config(uid: str | None = None) -> str:
 def settings(who: str, agent: bool = False) -> str:
     voice = {} if agent else VOICE
     if who == OWNER:
-        return json.dumps({"autoMemoryEnabled": False, **voice, "permissions": BROWSER_PERMISSIONS, "hooks": {**PROMPT_HOOK, "PreToolUse": [
+        return json.dumps({"autoMemoryEnabled": False, **voice, "permissions": OWNER_PERMISSIONS, "hooks": {**PROMPT_HOOK, "PreToolUse": [
             {"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": WAKE_BROWSER}]}]}})
     # The global CLAUDE.md is the owner's: its server and laptop notes stay out of other accounts' chats.
     own = str(config.HOME / ".claude/CLAUDE.md")

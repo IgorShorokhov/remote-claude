@@ -10,7 +10,7 @@ from pathlib import Path
 from . import fsroots
 
 MAX_BYTES = 5 * 1024 * 1024
-RAW_MAX_BYTES = 100 * 1024 * 1024
+RAW_MAX_BYTES = 250 * 1024 * 1024
 # Large attachments are kept for a week, then removed; smaller ones stay with the chat.
 PRUNE_BYTES = 20 * 1024 * 1024
 PRUNE_AGE = 7 * 24 * 3600

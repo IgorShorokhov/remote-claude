@@ -1,5 +1,8 @@
 (function () {
   var P = window.Portal = { tabs: {} };
+  // The top bar indicator (static/status.js) takes these entries over; a page without it (a test page) still keeps them.
+  P.status = { _entries: {}, _last: {}, set: function (key, level, text, options) { this._entries[key] = { level: level, text: text, options: options || {} }; this._last[key] = text; },
+    clear: function (key) { delete this._entries[key]; this._last[key] = ""; }, get: function (key) { return this._entries[key] || null; }, render: function () {} };
   var el;
   var tipCount = 0;
 
@@ -70,7 +73,6 @@
     forbidden: ["Not allowed for your role", null],
     server: ["Server not responding", "Reload"]
   };
-  var bar = null;
   var lastFail = { at: 0, kind: null };
   var RETRY_MS = 5000;
   var account = null;
@@ -122,28 +124,14 @@
       .catch(function () { location.reload(); });
   });
 
+  // The server's state goes to the one indicator in the top bar (static/status.js).
   P.notify = function (kind) {
-    if (!bar) {
-      bar = el("div", { class: "authbar", role: "alert", hidden: "hidden" });
-      document.body.appendChild(bar);
-    }
-    if (!kind) {
-      bar.hidden = true;
-      bar.textContent = "";
-      return;
-    }
+    if (!kind) { P.status.clear("server"); return; }
     var m = MSG[kind] || MSG.server;
-    bar.textContent = "";
-    bar.appendChild(el("span", { text: m[0] }));
-    if (m[1]) {
-      var b = el("button", { type: "button", class: "btn primary", text: m[1] });
-      b.addEventListener("click", function () {
-        if (kind === "auth") location.assign("/");
-        else location.reload();
-      });
-      bar.appendChild(b);
-    }
-    bar.hidden = false;
+    P.status.set("server", kind === "forbidden" ? "warn" : "error", m[0], { actions: m[1] ? [{ label: m[1], run: function () {
+      if (kind === "auth") location.assign("/");
+      else location.reload();
+    } }] : [] });
   };
 
   function fail(kind, status, text, show) {

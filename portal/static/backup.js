@@ -49,7 +49,8 @@
     var option = ui.model.selectedOptions && ui.model.selectedOptions[0];
     var name = ui.model.value && option ? option.textContent.split(' · ')[0] : 'Choose a model';
     var text = name + (ui.model.value && ui.effort.value !== 'default' ? ' · ' + ui.effort.value.charAt(0).toUpperCase() + ui.effort.value.slice(1) : '');
-    ui.modelToggle.replaceChildren(el('span', { class: 'model-label', text: text }));
+    if (ui.modelChip) ui.modelChip.setLabel(text);
+    else ui.modelToggle.replaceChildren(el('span', { class: 'model-label', text: text }));
     ui.modelToggle.title = ui.model.value ? text + ' (' + ui.model.value + ')' : text;
     ui.modelToggle.classList.toggle('model-missing', !ui.model.value);
   }
@@ -65,7 +66,9 @@
       api('GET', '/chats/' + sid + '/live').then(function (live) {
         if (watching !== me) return;
         if (live.events !== me.events) { me.events = live.events; dialogue.event({ type: 'transcript_ready', sid: sid }); }
-        if (live.running && live.text) dialogue.event({ type: 'terminal_preview', sid: sid, turn_id: live.turn_id, stream_id: 's' + live.step, part_id: 0, text: live.text });
+        // source 'agent': the model writes Markdown, not a terminal screen. Without the mark the reply is painted as
+        // terminal text and only turns into Markdown, tables and visual blocks once it is saved — the whole answer long.
+        if (live.running && live.text) dialogue.event({ type: 'terminal_preview', source: 'agent', sid: sid, turn_id: live.turn_id, stream_id: 's' + live.step, part_id: 0, text: live.text });
         ui.section.classList.toggle('agent-running', !!live.running);
         var row = chats.find(function (c) { return c.id === sid; });
         if (row && !!row.running !== !!live.running) { refresh(); }
@@ -127,20 +130,25 @@
     input.select();
   }
 
+  // The bin deletes at once, as in Code Web: no question box. The row leaves immediately and comes back only if the server refuses.
   function deleteChat(c) {
-    P.ask('Delete “' + c.title + '”? Its history is removed.', { ok: 'Delete' }).then(function (yes) {
-      if (!yes) return;
-      api('DELETE', '/chats/' + c.id, {}).then(function () {
-        if (current && current.id === c.id) {
-          current = null;
-          ui.title.textContent = 'API Agent';
-          ui.model.value = '';
-          dialogue.connection(false);
-          dialogue.select(null, false, null);
-        }
-        return refresh();
-      }).catch(function (e) { status(e.message); });
-    });
+    var li = ui.list.querySelector('.chat-item[data-id="' + c.id + '"]');
+    var still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (li && li.animate && !still && li.getClientRects().length) {
+      var height = li.getBoundingClientRect().height;
+      li.style.overflow = "hidden";
+      li.animate([{ opacity: 1, transform: "none", height: height + "px" }, { opacity: 0, transform: "translateX(-12px)", height: height + "px", offset: .55 }, { opacity: 0, transform: "translateX(-12px)", height: "0px" }],
+        { duration: 260, easing: "cubic-bezier(.23,1,.32,1)", fill: "forwards" });
+    }
+    if (current && current.id === c.id) {
+      current = null;
+      ui.title.textContent = 'API Agent';
+      ui.model.value = '';
+      dialogue.connection(false);
+      dialogue.select(null, false, null);
+    }
+    api('DELETE', '/chats/' + c.id, {}).then(function () { return refresh(); })
+      .catch(function (e) { status(e.message); renderList(); });
   }
 
   // The same row as a Code Web chat: status dot, name, then a pencil and a bin that show on hover (always on touch screens).
@@ -480,6 +488,12 @@
         ui.list
       ]));
       ui.modelToggle = el('button', {type: 'button', class: 'model-toggle', 'aria-haspopup': 'true', 'aria-expanded': 'false'});
+      // The same split chip as Rustvy and Code Web: drag or scroll either half to walk the model or the effort list.
+      if (P.gestures) ui.modelChip = P.gestures.splitChip(ui.modelToggle, {
+        model: ui.model, effort: ui.effort,
+        modelEnabled: function () { return !ui.model.disabled && ui.model.options.length > 1; },
+        effortEnabled: function () { return !ui.effort.disabled; }
+      });
       ui.modelPanel = el('div', {class: 'model-panel viewport-menu', role: 'group', 'aria-label': 'Model and effort', hidden: 'hidden'}, [ui.model, ui.effort, ui.effortNote, ui.modelStatus, settingsBtn]);
       function placeMenu() {
         if (ui.modelPanel.hidden) return;
@@ -584,7 +598,7 @@
           api: '/api/backup',
           brand: 'API Agent',
           attachments: true,
-          maxUpload: 50 * 1024 * 1024,
+          maxUpload: 250 * 1024 * 1024,
           usage: false,
           send: function (text) {
             var hasConsent = current && ((current.model_selected === 1 || current.model_selected === true) || (current.model_selected === undefined && !!current.model && current.model !== 'backup'));
@@ -618,6 +632,7 @@
           uploadUrl: function (f) { return '/api/backup/chats/' + encodeURIComponent(f.dir) + '/uploads/raw?name=' + encodeURIComponent(f.file); },
           resume: function () { return Promise.resolve(false); }
         });
+        if (P.loadMarkdown) P.loadMarkdown().then(function () { if (dialogue.renderMarkdown) dialogue.renderMarkdown(); }, function () {});
         var clip = host.querySelector('.dialogue-attach');
         if (clip) clip.after(bar); else host.querySelector('.dialogue-composer').prepend(bar);
         return loadStatusAndModels();

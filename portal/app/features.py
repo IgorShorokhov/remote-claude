@@ -4,9 +4,10 @@ A section that is off disappears from every account's menu and its API answers 4
 """
 from . import config
 
-ALL = ("chat", "browser", "console", "backup", "prompts", "skills", "instructions", "memory", "devices", "pc", "sync", "vpn", "access", "voice")
+ALL = ("chat", "browser", "console", "backup", "prompts", "skills", "instructions", "memory", "devices", "pc", "sync", "vpn", "access", "voice", "rustvy")
 PREFIXES = {
     "backup": ("/api/backup",),
+    "rustvy": ("/api/rustvy", "/api/rustvy-opencode"),
     "prompts": ("/api/prompts",),
     "skills": ("/api/skills",),
     "instructions": ("/api/personal/instructions",),
@@ -33,7 +34,7 @@ def on(name: str) -> bool:
 
 def blocked(path: str) -> bool:
     live = enabled()
-    return any(name not in live and any(path == p or path.startswith(p + "/") for p in prefixes) for name, prefixes in PREFIXES.items())
+    return any(name not in live and any(path == p or path.startswith(p + "/") for p in paths) for name, paths in PREFIXES.items())
 
 
 def tabs(ids: list[str]) -> list[str]:

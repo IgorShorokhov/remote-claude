@@ -116,3 +116,8 @@ input[type=text],input[type=search]{font:inherit;font-size:14px;color:var(--text
 .modal .row input[type="text"]{flex:1 1 200px;min-width:0}
 .copy-fallback{position:fixed;left:-10000px;top:0;opacity:0}
 html.identity-pending #panel,html.identity-pending #navigation{visibility:hidden}
+/* VPN section (decision 244): steps for Happ and the subscription link, which must wrap on a phone. */
+.vpn-box .vpn-step{margin:18px 0}
+.vpn-box .vpn-step h3{margin:0 0 6px}
+.vpn-box code.vpn-url{display:block;margin:8px 0 4px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere;word-break:break-all;font-size:12px;user-select:all}
+.vpn-box .vpn-owner{margin-top:26px;padding-top:14px;border-top:1px solid var(--line)}

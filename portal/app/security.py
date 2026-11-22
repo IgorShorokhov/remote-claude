@@ -16,6 +16,7 @@ TABS = (
     ("chat", "Chat"),
     ("browser", "Browser"),
     ("code", "Code"),
+    ("rustvy", "Rustvy · OpenCode"),
     ("backup", "API Agent"),
     ("prompts", "Prompts"),
     ("skills", "Skills"),
@@ -27,14 +28,18 @@ TABS = (
     ("sync", "Sync"),
     ("vpn", "VPN"),
     ("access", "Access"),
+    ("settings", "Settings"),
 )
-OWNER_TABS = frozenset({"browser", "backup", "pc", "sync", "vpn", "access"})
+OWNER_TABS = frozenset({"browser", "backup", "pc", "sync", "access"})
+# Every account gets both engines; each engine keeps chats, folders and history per account.
+SHARED_TABS = frozenset({"rustvy"})
 TABS_BY_ROLE = {
     "admin": [t[0] for t in TABS],
-    "user": [t[0] for t in TABS if t[0] not in OWNER_TABS],
+    # The paid Rustvy section includes both engines; the other owner-only tabs stay the owner's.
+    "user": [t[0] for t in TABS if t[0] not in OWNER_TABS or t[0] in SHARED_TABS],
 }
 USER_API = ("/api/models", "/api/usage", "/api/sessions", "/api/chats", "/api/history",
-            "/api/prompts", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices")
+            "/api/prompts", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices", "/api/rustvy", "/api/rustvy-opencode")
 USER_API_SUBPATHS = ("/api/personal", "/api/term")
 
 PUBLIC_PATHS = frozenset({"/api/health"})
@@ -46,6 +51,7 @@ PUBLIC_WS = frozenset({"/ext/bridge"})
 RAW_UPLOAD = "/api/uploads/raw"
 RAW_UPLOAD_BACKUP = re.compile(r"/api/backup/chats/[0-9a-f]{32}/uploads/raw")
 RAW_UPLOAD_SKILLS = re.compile(r"/api/skills/(import|[a-z0-9][a-z0-9-]{0,63}/upload)")  # archives and skill files as raw bytes
+RAW_UPLOAD_RUSTVY = re.compile(r"/api/(?:rustvy|rustvy-opencode)/chats/[0-9a-f]{32}/uploads/raw")  # chat attachments as raw bytes
 
 
 def allowed_roles(method: str, path: str) -> frozenset[str]:
@@ -62,6 +68,9 @@ def allowed_roles(method: str, path: str) -> frozenset[str]:
         # One set of skills for everyone: every account reads them, only an admin changes them (decision 228).
         if path == "/api/skills" or path.startswith("/api/skills/"):
             return ANY if method in READ else ADMIN
+        # The VPN page with the Happ subscription is everyone's; the WARP switch under it stays the owner's (decision 244).
+        if path == "/api/vpn" and method in READ:
+            return ANY
         # Caddy asks whether this account may open the shared Chat desktop (decision 229).
         if path == accounts.GATE and method in READ:
             return ANY
@@ -103,7 +112,7 @@ def _json_ct(headers, path: str = "") -> bool:
         return False
     kind = vals[0].split(b";")[0].strip().lower()
     # Raw attachment bytes are the only non-JSON write; X-Portal and Origin still guard it.
-    return kind == b"application/json" or (path == RAW_UPLOAD or RAW_UPLOAD_BACKUP.fullmatch(path) is not None or RAW_UPLOAD_SKILLS.fullmatch(path) is not None) and kind == b"application/octet-stream"
+    return kind == b"application/json" or (path == RAW_UPLOAD or RAW_UPLOAD_BACKUP.fullmatch(path) is not None or RAW_UPLOAD_SKILLS.fullmatch(path) is not None or RAW_UPLOAD_RUSTVY.fullmatch(path) is not None) and kind == b"application/octet-stream"
 
 
 class AuthMiddleware:

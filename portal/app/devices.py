@@ -21,6 +21,20 @@ EXTENSION_ZIP = DIST_DIR / "claude-browser-bridge.zip"
 TID_RE = re.compile(r"[0-9a-f]{8}")
 
 
+def notice_file() -> Path:
+    return ext.directory() / "devices-notice.json"
+
+
+def removed_notice(email: str) -> list:
+    """Connections the owner's server move removed (written once by the admin); shown on the Computers tab until dismissed."""
+    try:
+        data = json.loads(notice_file().read_text())
+    except (OSError, ValueError):
+        return []
+    rows = data.get(email) if isinstance(data, dict) else None
+    return [str(x)[:80] for x in rows][:20] if isinstance(rows, list) else []
+
+
 def agent_source() -> bytes:
     return (AGENT_DIR / "portal_agent.py").read_bytes()
 
@@ -95,7 +109,20 @@ def build_router() -> APIRouter:
                 item.update({k: live[tid].get(k) for k in ("os", "host", "version", "state", "connected_at")})
             rows.append(item)
         rows.sort(key=lambda d: (not d["online"], d["kind"], d["label"].lower()))
-        return {"devices": rows, "portal": portal_origin(request), "agent_version": agent_version(), "extension": EXTENSION_ZIP.exists()}
+        return {"devices": rows, "portal": portal_origin(request), "agent_version": agent_version(), "extension": EXTENSION_ZIP.exists(),
+                "removed": removed_notice(who["email"])}
+
+    @r.delete("/api/devices/notice")
+    async def dismiss_notice(request: Request):
+        email = request.scope["portal"]["email"]
+        try:
+            data = json.loads(notice_file().read_text())
+        except (OSError, ValueError):
+            return {"ok": True}
+        if isinstance(data, dict) and email in data:
+            data.pop(email)
+            ext.write_private(notice_file(), json.dumps(data).encode())
+        return {"ok": True}
 
     @r.delete("/api/devices/{tid}")
     async def disconnect(tid: str, request: Request):

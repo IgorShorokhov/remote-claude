@@ -1,4 +1,5 @@
 (function () {
+  // VPN section (decision 244): every account gets the Happ subscription and the steps; the owner also gets the WARP switch.
   var P = window.Portal;
   var el = P.el;
   var box = null;
@@ -11,107 +12,119 @@
     box.appendChild(el("div", { class: "stub", text: text }));
   }
 
-  function seen(d) {
-    if (d.self) return "this VPS";
-    if (d.online) return "online";
-    if (!d.last_seen || /^0001-/.test(d.last_seen)) return "offline";
-    var t = Date.parse(d.last_seen);
-    return isNaN(t) ? "offline" : "offline, last seen " + P.fmtTime(Math.round(t / 1000));
+  function step(n, title, kids) {
+    return el("div", { class: "vpn-step" }, [el("h3", { text: n + ". " + title })].concat(kids));
   }
 
   function toggle(sw) {
     if (busy) return;
     var action = sw.saved === "on" ? "off" : "on";
     var text = action === "on"
-      ? "Route VPN client traffic through WARP?"
-      : "Stop routing VPN client traffic through WARP (clients exit directly via the VPS IP)?";
-    P.ask(text, { ok: "Yes" }).then(function (yes) {
+      ? "Пустить трафик клиентов VPN через Cloudflare WARP? Сайты увидят адрес WARP, а не сервера. UDP (звонки, игры) по-прежнему идёт напрямую."
+      : "Вернуть клиентам VPN прямой выход с адреса сервера?";
+    P.ask(text, { ok: action === "on" ? "Включить" : "Выключить" }).then(function (yes) {
       if (!yes) return;
       busy = true;
-      note("Switching " + action + "...");
+      note(action === "on" ? "Включаю WARP…" : "Выключаю WARP…");
       P.api("POST", "/api/vpn/warp", { action: action, confirm: "route-vpn" }).then(function (r) {
         busy = false;
         render(r);
       }).catch(function (e) {
         busy = false;
-        note("Switch failed: " + e.message);
+        note("Не получилось: " + e.message);
         setTimeout(load, 3000);
       });
     });
   }
 
+  function owner(r) {
+    var wrap = el("div", { class: "vpn-owner" }, [el("h3", { text: "Выход через WARP (только владелец)" })]);
+    if (r.result) wrap.appendChild(el("div", { class: "sess-meta", text: "Последнее действие: " + r.result }));
+    var sw = r.switch;
+    if (sw) {
+      var on = sw.saved === "on";
+      var btn = el("button", { type: "button", class: "btn" + (on ? "" : " primary"), text: on ? "Выключить" : "Включить" });
+      btn.addEventListener("click", function () { toggle(sw); });
+      wrap.appendChild(el("div", { class: "row" }, [
+        el("span", { class: "pcdot " + (on ? (sw.warp_ok ? "ok" : "bad") : "wait") }),
+        el("span", { class: "pcname", text: on ? "Клиенты выходят через WARP" : "Клиенты выходят с адреса сервера" }),
+        btn
+      ]));
+      wrap.appendChild(el("div", { class: "sess-meta", text: sw.warp_ok ? "WARP отвечает" + (sw.warp_ip ? ", адрес " + sw.warp_ip : "") : "WARP сейчас не отвечает" }));
+    }
+    wrap.appendChild(el("div", { class: "sess-meta", text: "Claude Code ходит через WARP всегда; переключатель меняет выход только для клиентов VPN." }));
+    (r.errors || []).forEach(function (e) { wrap.appendChild(el("div", { class: "warn", text: e })); });
+    var j = r.journal || [];
+    if (j.length) {
+      wrap.appendChild(el("h3", { text: "Журнал переключений" }));
+      j.forEach(function (i) {
+        wrap.appendChild(el("div", { class: "sess-meta", text: P.fmtTime(i.ts) + "  " + i.email + "  " + i.action + "  " + i.result }));
+      });
+    }
+    return wrap;
+  }
+
   function render(r) {
     box.textContent = "";
     box.appendChild(el("h2", { text: "VPN" }));
-    if (r.result) box.appendChild(el("div", { class: "sess-meta", text: "Last action: " + r.result }));
-
-    var sw = r.switch;
-    var warpHead = el("div", { class: "row" });
-    if (sw) {
-      warpHead.appendChild(el("span", { class: "pcdot " + (sw.warp_ok ? "ok" : "bad") }));
-      warpHead.appendChild(el("strong", { text: sw.warp_ok ? "WARP connected" : "WARP not responding" }));
-      if (sw.warp_ip) warpHead.appendChild(el("span", { class: "sess-meta", text: "exit IP " + sw.warp_ip }));
-    } else {
-      warpHead.appendChild(el("span", { class: "pcdot bad" }));
-      warpHead.appendChild(el("strong", { text: "WARP switch unavailable" }));
-    }
-    box.appendChild(warpHead);
-
-    if (sw) {
-      var on = sw.saved === "on";
-      var state = on ? (sw.rules === "on" ? "On" : "On (paused: WARP or tunnel down, clients exit directly)") : "Off";
-      var btn = el("button", { type: "button", class: "btn" + (on ? "" : " primary"), text: on ? "Turn off" : "Turn on" });
-      btn.addEventListener("click", function () { toggle(sw); });
-      box.appendChild(el("div", { class: "row" }, [
-        el("span", { class: "pcdot " + (on ? (sw.rules === "on" ? "ok" : "bad") : "wait") }),
-        el("span", { class: "pcname", text: "Route VPN clients through WARP: " + state }),
-        btn
-      ]));
-    }
-    box.appendChild(el("div", { class: "sess-meta", text: "Claude Code always uses WARP; this switch affects only VPN clients." }));
-
-    if (r.exit_node) {
-      box.appendChild(el("div", { class: "sess-meta", text: "Exit node: " + (r.exit_node.approved ? "advertised and approved" : "not approved") }));
+    box.appendChild(el("p", { class: "muted", text: "Личный VPN на сервере портала. Работает в приложении Happ на телефоне и компьютере." }));
+    if (!r.ready) {
+      box.appendChild(el("div", { class: "stub", text: "На этом сервере VPN не настроен." }));
+      if (r.owner) box.appendChild(owner(r));
+      return;
     }
 
-    box.appendChild(el("h3", { text: "Tailscale devices" }));
-    var list = el("div", { class: "pclist" });
-    (r.devices || []).forEach(function (d) {
-      list.appendChild(el("div", { class: "pcrow" }, [
-        el("span", { class: "pcdot " + (d.online ? "ok" : "wait") }),
-        el("span", { class: "pcname", text: d.name }),
-        el("span", { class: "sess-meta", text: d.ip }),
-        el("span", { class: "sess-meta", text: d.os }),
-        el("span", { class: "sess-meta", text: seen(d) + (d.active && !d.self ? ", active" : "") })
-      ]));
+    var link = el("a", { href: r.happ, target: "_blank", rel: "noopener noreferrer", text: "happ.su" });
+    var where = el("p", { text: "Приложение есть для iPhone, Android, macOS и Windows. Ссылки на магазины — на сайте " });
+    where.appendChild(link);
+    where.appendChild(document.createTextNode("."));
+    box.appendChild(step(1, "Поставь Happ", [where]));
+
+    var url = el("code", { class: "vpn-url", text: r.subscription });
+    var copy = el("button", { type: "button", class: "btn primary", text: "Скопировать подписку" });
+    copy.addEventListener("click", function () {
+      Promise.resolve(P.copyText(r.subscription)).then(function () { copy.textContent = "Скопировано"; }, function () { copy.textContent = "Скопируй вручную"; });
+      setTimeout(function () { copy.textContent = "Скопировать подписку"; }, 2500);
     });
-    box.appendChild(list);
+    box.appendChild(step(2, "Добавь подписку", [
+      el("p", { text: "Скопируй ссылку, открой Happ, нажми «+» и выбери вставку из буфера. Маршрутизация добавится сама: российские сайты пойдут напрямую, остальное через VPN." }),
+      el("div", { class: "row" }, [copy]),
+      url,
+      el("p", { class: "sess-meta", text: "Ссылка личная для этого сервера: не публикуй её." })
+    ]));
 
-    (r.errors || []).forEach(function (e) { box.appendChild(el("div", { class: "warn", text: e })); });
+    box.appendChild(step(3, "Подключись", [el("ul", {}, (r.servers || []).map(function (s) {
+      var li = el("li", {}, [el("strong", { text: s.name })]);
+      li.appendChild(document.createTextNode(" — " + s.about));
+      return li;
+    }))]));
 
-    box.appendChild(el("h3", { text: "Switch log" }));
-    var j = r.journal || [];
-    if (!j.length) box.appendChild(el("div", { class: "sess-meta", text: "No switches yet" }));
-    j.forEach(function (i) {
-      box.appendChild(el("div", { class: "sess-meta", text: P.fmtTime(i.ts) + "  " + i.email + "  " + i.action + "  " + i.result }));
-    });
+    box.appendChild(step(4, "Если не работает", [el("ul", {}, [
+      el("li", { text: "Обнови подписку в Happ (кнопка обновления у подписки). Если обновление не проходит, временно отключи VPN и обнови ещё раз." }),
+      el("li", { text: "Если правила маршрутизации поменялись, удали подписку и добавь её заново: Happ применяет их при добавлении." }),
+      el("li", { text: "На мобильном интернете попробуй второй сервер из списка." })
+    ])]));
+
+    if (r.owner) box.appendChild(owner(r));
   }
 
   function load(refresh) {
     if (busy) return Promise.resolve();
-    if (refresh) {
-      P.api("POST", "/api/vpn/refresh", {}).then(function () { setTimeout(function () { load(); }, 4000); }, function () {});
-    }
-    return P.api("GET", "/api/vpn").then(function (r) { if (!busy) render(r); }).catch(function (e) {
-      note("VPN status failed: " + e.message);
+    return P.api("GET", "/api/vpn").then(function (r) {
+      if (refresh && r.owner) {
+        P.api("POST", "/api/vpn/refresh", {}).then(function () { setTimeout(function () { load(); }, 4000); }, function () {});
+      }
+      if (!busy) render(r);
+    }).catch(function (e) {
+      note("Не удалось загрузить раздел: " + e.message);
     });
   }
 
   P.tabs.vpn = {
     init: function (section) {
-      box = el("div", { class: "pcbox" });
+      box = el("div", { class: "pcbox vpn-box" });
       section.appendChild(box);
-      note("Loading...");
+      note("Загружаю…");
     },
     onShow: function () {
       load(true);

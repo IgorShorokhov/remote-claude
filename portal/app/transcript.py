@@ -87,7 +87,11 @@ def entries(d: dict) -> list[dict]:
     uid = str(d.get("uuid") or "")
     content = msg.get("content")
     if kind == "assistant" and d.get("isApiErrorMessage"):
-        return [{"kind": "turn_error", "id": uid, "ts": ts}]
+        # The reason is right here ("Failed to authenticate: OAuth session expired…") and used to be thrown away, so the
+        # dialogue could only say "Check Console". It travels with the item and is shown as the marker's own text.
+        reason = " ".join(part["text"] for part in content if isinstance(part, dict)
+                          and part.get("type") == "text" and isinstance(part.get("text"), str)).strip() if isinstance(content, list) else ""
+        return [{"kind": "turn_error", "id": uid, "ts": ts, **({"reason": reason[:600]} if reason else {})}]
     if (kind == "assistant" and msg.get("model") == "<synthetic>"
             and content == [{"type": "text", "text": "No response requested."}]):
         return [{"kind": "turn_unanswered", "id": uid, "ts": ts}]

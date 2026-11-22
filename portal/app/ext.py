@@ -376,6 +376,7 @@ def build_router() -> APIRouter:
         info = request.scope["portal"]
         wanted = code.strip().upper()
         row = grants.by_user_code(wanted) if CODE_RE.fullmatch(wanted) else None
+        heading = {"pc": "Connect computer", "browser": "Connect Chrome"}.get((row or {}).get("kind"), "Sign in to VS Code")
         if row is None:
             body = ('<h1>Sign in to VS Code</h1><p>Enter the code shown in VS Code.</p>'
                     '<input id="ext-code" maxlength="9" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false">'
@@ -400,7 +401,7 @@ def build_router() -> APIRouter:
                     f'<p class="muted">Approve only if the same code is shown in VS Code.</p>'
                     f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
         body += '<p id="ext-status" class="muted" role="status"></p>'
-        return page("Sign in to VS Code", body, '<script src="/static/ext-authorize.js"></script>')
+        return page(heading, body, '<script src="/static/ext-authorize.js"></script>')
 
     @r.post("/ext/approve")
     async def approve(request: Request, body: ApproveIn):

@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from .config import PORTAL_HOST, ROLES_FILE, STATIC_DIR, USERS_FILE
-from . import accounts, browser_bridge, features, chats, config, devices, ext, identity, memory_job, personal, presence, prompts, skills, speech, users, vpn
+from . import accounts, browser_bridge, features, chats, config, devices, ext, identity, memory_job, personal, presence, prompts, rustvy, rustvy_opencode, skills, speech, users, vpn
 from .api import build_router
 from .history import HistoryIndex
 from .roles import RolesStore
@@ -136,6 +136,8 @@ def create_app(roles_file=None, host=None, users_file=None) -> FastAPI:
     app.include_router(speech.build_router())
     from . import backup_agent
     app.include_router(backup_agent.build_router())
+    app.include_router(rustvy.build_router())  # Rustvy: every account, on the provider's Claude models
+    app.include_router(rustvy_opencode.build_router())
 
     @app.get("/api/health")
     async def health():

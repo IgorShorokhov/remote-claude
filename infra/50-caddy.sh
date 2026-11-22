@@ -315,7 +315,9 @@ http://:@LISTEN@ {
 				}
 				@portal_user {
 					vars {portal_role} user
-					path /api/models /api/usage /api/sessions /api/sessions/* /api/chats /api/chats/* /api/history /api/history/* /api/personal/* /api/prompts /api/prompts/* /api/speech /api/uploads /api/uploads/* /api/dirs /api/term/* /api/presence /api/devices /api/devices/*
+					# Keep in step with security.allowed_roles: a section a user account gets in the portal needs its paths here too,
+					# or the tab shows up and every request behind it answers 403 before the portal sees it (test_caddy_user_paths.py).
+					path /api/models /api/usage /api/sessions /api/sessions/* /api/chats /api/chats/* /api/history /api/history/* /api/personal/* /api/prompts /api/prompts/* /api/speech /api/uploads /api/uploads/* /api/dirs /api/term/* /api/presence /api/devices /api/devices/* /api/skills /api/skills/* /api/rustvy /api/rustvy/* /api/rustvy-opencode /api/rustvy-opencode/* /api/vpn
 				}
 
 				@portal_ext_sso {
@@ -540,6 +542,13 @@ EOT
   check 200 "user скачивает установщик" user GET /api/devices/download/windows
   check 200 "user DELETE /api/devices/<id>" user DELETE /api/devices/0123abcd -H "Origin: $OK"
   check 403 "user /api/devicesx" user GET /api/devicesx
+  # A section every account gets (decision 228: Skills, decision 231: Rustvy) must reach the portal; its own rules decide the rest.
+  check 200 "user /api/skills" user GET /api/skills
+  check 403 "user /api/skillsx" user GET /api/skillsx
+  check 200 "user /api/rustvy/status" user GET /api/rustvy/status
+  check 200 "user POST /api/rustvy/chats" user POST /api/rustvy/chats -H "Origin: $OK"
+  check 403 "user /api/rustvyx" user GET /api/rustvyx
+  check 403 "user POST /api/rustvy без Origin" user POST /api/rustvy/chats
   check 200 "user /api/history" user GET /api/history/abc
   check 200 "user /api/term с именем" user GET /api/term/main
   check 200 "user POST /api/chats" user POST /api/chats -H "Origin: $OK"
@@ -905,7 +914,9 @@ fi
 sleep 1
 systemctl is-active --quiet caddy || { echo "caddy не запустился" >&2; journalctl -u caddy -n 15 --no-pager | cut -c1-200 >&2; exit 1; }
 
-listen=$(ss -ltnpH | grep '"caddy"' | awk '{print $4}' | sort | tr '\n' ' ')
+# Only the portal's caddy.service counts: a second Caddy (agent-front on a server with its own domain) listens on its own ports.
+cpid=$(systemctl show caddy --property=MainPID --value)
+listen=$(ss -ltnpH | grep "pid=$cpid," | awk '{print $4}' | sort | tr '\n' ' ')
 if [ "$listen" != "127.0.0.1:8080 " ]; then
   echo "caddy слушает не только 127.0.0.1:8080: $listen" >&2
   exit 1

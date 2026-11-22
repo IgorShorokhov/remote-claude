@@ -17,7 +17,13 @@
   var chatIntent = {};
   var enc = new TextEncoder();
 
-  function setStatus(t) { ui.status.textContent = t; }
+  // Every Code Web state line goes to the one indicator in the top bar (static/status.js), not to a line of its own.
+  function setStatus(t) {
+    if (!t || t === "connected") { P.status.clear("code"); return; }
+    var busy = /^(connecting|reconnecting|starting)/.test(t);
+    var level = busy || /^(session closed|not running)/.test(t) ? "info" : /^(disconnected|Claude is slow)/.test(t) ? "warn" : "error";
+    P.status.set("code", level, t.charAt(0).toUpperCase() + t.slice(1), { tab: "code", busy: busy });
+  }
 
   function modelName(id) {
     if (!id || id === "default") return "Model not saved";
@@ -129,11 +135,13 @@
       P.loadCss("/static/vendor/katex/katex.min.css");
       return P.loadScript("/static/vendor/katex/katex.min.js").catch(function () {});
     }).then(function () { return P.loadScript("/static/code-widgets.js").catch(function () {}); })
-      .then(function () { return P.loadScript("/static/code-markdown.js"); })
-      .then(function () { if (ui.dialogue && ui.dialogue.renderMarkdown) ui.dialogue.renderMarkdown(); })
+      .then(function () { return P.loadScript("/static/code-markdown.js"); });
+    state.markdownLib.then(function () { if (ui.dialogue && ui.dialogue.renderMarkdown) ui.dialogue.renderMarkdown(); })
       .catch(function () { ui.warn.textContent = "Markdown unavailable; plain text shown."; ui.warn.hidden = false; });
     return state.markdownLib;
   }
+  // API Agent and Rustvy draw their chats with the same dialogue; without this they showed raw Markdown until Code Web had been opened.
+  P.loadMarkdown = loadMarkdown;
 
   function loadLibs() {
     if (state.libs) return state.libs;
@@ -254,25 +262,32 @@
     try { state.fit.fit(); } catch (e) {}
   }
 
+  // WebSocket.send() throws only when the socket is CONNECTING; on CLOSING and CLOSED it silently drops the frame. That is
+  // how a message "disappeared": the socket was closing (a phone woke up, the network blinked) and the frame went nowhere
+  // while the page still showed it as sent. A socket that is not OPEN now refuses the frame, so the dialogue keeps the
+  // text and offers Retry instead of losing it.
+  function openSocket() { return !!state.ws && state.ws.readyState === 1; }
+  function frame(payload) {
+    if (ui.modelBusy || !openSocket()) return false;
+    try { state.ws.send(payload); return true; }
+    catch (e) { setStatus("Not sent: the connection is restarting. The text is kept."); return false; }
+  }
   function sendBytes(bytes) {
-    if (ui.modelBusy || !state.ws || state.ws.readyState !== 1) return false;
-    state.ws.send(bytes);
-    return true;
+    return frame(bytes);
   }
 
   // A chat run as a process (agent mode) has no terminal: its messages go as one frame, and there is no CLI pane or dictation.
   function isAgent() { return !!(state.name && (sessions[state.name] || {}).agent); }
 
   function sendMessage(text) {
-    if (ui.modelBusy || !state.ws || state.ws.readyState !== 1 || !text) return false;
+    if (!text) return false;
     if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text) || /[\ud800-\udfff]/u.test(text)) {
       setStatus("message has unsupported control characters");
       return false;
     }
     var error = pasteLimit(text);
     if (error) { setStatus(error); return false; }
-    state.ws.send(JSON.stringify({ type: "message", text: text }));
-    return true;
+    return frame(JSON.stringify({ type: "message", text: text }));
   }
 
   function pasteEnter(text, slow) {
@@ -292,16 +307,14 @@
   }
 
   function sendPaste(text) {
-    if (ui.modelBusy || !state.ws || state.ws.readyState !== 1 || !text) return false;
+    if (!text || ui.modelBusy || !openSocket()) return false;
     if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(text) || /[\ud800-\udfff]/u.test(text)) {
       setStatus("paste has unsupported control characters");
       return false;
     }
-    var frame = JSON.stringify({ type: "paste", text: text });
     var error = pasteLimit(text);
     if (error) { setStatus(error); return false; }
-    state.ws.send(frame);
-    return true;
+    return frame(JSON.stringify({ type: "paste", text: text }));
   }
 
   function sendInput(d) {
@@ -316,7 +329,7 @@
   function sendResize() {
     var t = state.term;
     if (!t || !state.ws || state.ws.readyState !== 1) return;
-    state.ws.send(JSON.stringify({ type: "resize", cols: Math.max(10, Math.min(500, t.cols)), rows: Math.max(10, Math.min(500, t.rows)) }));
+    frame(JSON.stringify({ type: "resize", cols: Math.max(10, Math.min(500, t.cols)), rows: Math.max(10, Math.min(500, t.rows)) }));
   }
 
   function setCtrl(on) {
@@ -503,7 +516,8 @@
   var ICON_BIN = ["M4 7h16", "M9 7V4.5h6V7", "M6.5 7l1 12.5h9l1-12.5", "M10 11v5M14 11v5"];
   // A separate label element lets long model names end in an ellipsis before the chevron.
   function toggleLabel(text) {
-    ui.modelToggle.replaceChildren(el("span", { class: "model-label", text: text }));
+    if (ui.modelChip) ui.modelChip.setLabel(text);
+    else ui.modelToggle.replaceChildren(el("span", { class: "model-label", text: text }));
     ui.modelToggle.title = text;
   }
 
@@ -1060,6 +1074,20 @@
     selectValue(ui.effortSelect, session.effort || savedEffort(chatById(state.chat), session.model), "Effort not saved");
   }
 
+  // A menu request that never answers used to keep ui.modelBusy true for good, and every send is refused while it is true
+  // (sendPaste, sendMessage, sendBytes): the chat simply stopped sending until the page was reloaded. The request now gives
+  // up on its own: the menu says so, and the composer is free again, so a message still goes out.
+  var CONTROLS_MS = 20000;
+  var controlsWatch = 0;
+  function controlsTimedOut(name) {
+    // Bumping modelEpoch makes the late answer of the hung request a stranger: when (if ever) it arrives, its handlers
+    // see another epoch and do not touch the menu. So the epoch is raised here, not compared with itself.
+    modelEpoch++;
+    ui.modelBusy = false;
+    ui.controlResult.textContent = "The menu did not answer. Sending works; reload to try the menu again.";
+    if (ui.dialogue) ui.dialogue.hold(false);
+    updateModel();
+  }
   function sendControls(name, change) {
     var body = { confirm: name, confirm_idle: true };
     if (change) {
@@ -1070,6 +1098,9 @@
     ui.modelBusy = true;
     ui.controlResult.textContent = "Checking…";
     updateModel();
+    clearTimeout(controlsWatch);
+    controlsWatch = setTimeout(function () { if (ui.modelBusy && epoch === modelEpoch) controlsTimedOut(name); }, CONTROLS_MS);
+    // The epoch guard above is checked before the bump inside controlsTimedOut, so a later answer cannot revive the menu.
     P.api("POST", "/api/sessions/" + encodeURIComponent(name) + "/controls", body).then(function (data) {
       if (state.name !== name || epoch !== modelEpoch) return;
       showControls(name, data);
@@ -1097,7 +1128,7 @@
           if (state.name === name && epoch === modelEpoch) showControls(name, data);
         }).catch(function () {});
       }
-    }).then(function () { ui.modelBusy = false; updateModel(); });
+    }).then(function () { clearTimeout(controlsWatch); ui.modelBusy = false; updateModel(); });
   }
 
   function showControls(name, data) {
@@ -1318,7 +1349,6 @@
       ]);
       ui.title = el("strong", { class: "term-title" });
       ui.path = el("span", { class: "dialogue-path muted small", title: "Start folder" });
-      ui.status = el("span", { class: "muted small" });
       ui.warn = el("div", { class: "warn", hidden: "hidden" });
       ui.copyStatus = el("span", { class: "console-copy-status muted small", role: "status", "aria-live": "polite" });
       ui.termBox = el("div", { class: "term-box" });
@@ -1342,7 +1372,7 @@
       ui.copyBtn.addEventListener("click", function () { copySelection(); });
       var full = el("button", { type: "button", class: "btn console-fullscreen", text: "Fullscreen" });
       P.input.fullscreen(full, section, function () { if (state.focusInput) state.focusInput(); }, ui.copyStatus, ["KeyC"]);
-      var head = ui.modelHome = el("div", { class: "term-head" }, [historyButton, scroll, ui.copyBtn, full, ui.title, ui.path, ui.status, ui.copyStatus]);
+      var head = ui.modelHome = el("div", { class: "term-head" }, [historyButton, scroll, ui.copyBtn, full, ui.title, ui.path, ui.copyStatus]);
       ui.modelSelect = el("select", { class: "active-model", "aria-label": "Model" });
       ui.catalogBtn = el("button", { type: "button", class: "btn", text: "Load models" });
       ui.catalogBtn.addEventListener("click", function () { requestControls(false); });
@@ -1362,6 +1392,13 @@
       ui.effortSelect.addEventListener("change", switchModel);
       ui.modelStatus = el("span", { class: "model-status muted small" });
       ui.modelToggle = el("button", { type: "button", class: "model-toggle", "aria-haspopup": "true", "aria-expanded": "false" });
+      // Two halves of one chip: the model on the left, the reasoning level on the right, each walked by a vertical drag or
+      // by the wheel. Both fire the selects' own change event, so switchModel() stays the single path to the server.
+      if (P.gestures) ui.modelChip = P.gestures.splitChip(ui.modelToggle, {
+        model: ui.modelSelect, effort: ui.effortSelect,
+        modelEnabled: function () { return !ui.modelBusy && !ui.modelSelect.disabled && !!modelChoices.length; },
+        effortEnabled: function () { return !ui.modelBusy && !ui.effortSelect.disabled && !ui.effortSelect.hidden; }
+      });
       ui.modelPanel = el("div", { class: "model-panel viewport-menu", role: "group", "aria-label": "Model and effort", hidden: "hidden" }, [ui.catalogBtn, ui.compactBtn, ui.modelSelect, ui.effortSelect, ui.effortNote, ui.autoHelp, ui.modelStatus, ui.controlResult]);
       var menuFrame = null;
       function placeModelMenu() {
