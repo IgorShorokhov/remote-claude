@@ -100,26 +100,40 @@ services:
       - "80:80"
       - "443:443"
 
+  edu-bridge:
+    <<: *portal
+    profiles: [education]
+    depends_on: [portal]
+    command: ["python3", "-I", "/app/app/edu_bridge.py"]
+    environment:
+      EDU_BRIDGE_SOCKET: /run/edu-ai/bridge.sock
+    volumes:
+      - run-portal:/run/agent-portal
+      - run-edu:/run/edu-ai
+
   education:
     image: ${EDUCATION_IMAGE:-remote-claude-education:local}
     profiles: [education]
     build:
       context: ${EDUCATION_CONTEXT:-../education}
     restart: unless-stopped
-    depends_on: [portal]
+    depends_on: [edu-bridge]
     command: ["python3", "manage.py", "runserver", "--host", "0.0.0.0", "--port", "8091", "--no-seed"]
     environment:
       REPETITOR_TRUST_PROXY: "1"
       REPETITOR_AI_BACKEND: claude
-      REPETITOR_CLAUDE_SOCKET: /run/agent-portal/portal.sock
+      REPETITOR_CLAUDE_SOCKET: /run/edu-ai/bridge.sock
+    mem_limit: 700m
+    pids_limit: 128
     volumes:
       - education:/data/education
-      - run-portal:/run/agent-portal
+      - run-edu:/run/edu-ai
 
 volumes:
   home:
   config:
   run-host:
   run-portal:
+  run-edu:
   front-data:
   education:

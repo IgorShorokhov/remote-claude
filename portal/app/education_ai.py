@@ -27,7 +27,7 @@ CALL_TIMEOUT = 15.0
 TURN_TIMEOUT = 90.0
 IDLE_TTL = 120.0
 HISTORY_SUFFIX = "education-ai"
-MAX_SESSIONS = 6
+MAX_SESSIONS = 2
 
 _lock = asyncio.Lock()
 _sessions: dict[str, "EduSession"] = {}
@@ -123,6 +123,14 @@ class EduSession:
         self.turn_result_text = ""
         self.turn_error: str | None = None
         self.initialized = False
+        self.exposed = False
+
+    def _refuse_tools(self, what) -> None:
+        self.exposed = True
+        self.turn_error = "Education assistant isolation check failed"
+        log.error("education_ai refused a session that has tools: %s", str(what)[:300])
+        if self.turn_done:
+            self.turn_done.set()
 
     def ended(self, code) -> None:
         self.alive = False
@@ -162,6 +170,9 @@ class EduSession:
             if isinstance(req_id, str):
                 keep(asyncio.create_task(self._deny_tool(req_id)))
         elif kind == "system" and msg.get("subtype") == "init":
+            if msg.get("tools") or msg.get("mcp_servers"):
+                self._refuse_tools({"tools": msg.get("tools"), "mcp_servers": msg.get("mcp_servers")})
+                return
             m = msg.get("model")
             if isinstance(m, str) and m:
                 self.current_model = m
@@ -172,6 +183,11 @@ class EduSession:
                 return
             if isinstance(mid, str):
                 self.seen_msg_ids.add(mid)
+            blocks = inner.get("content") if isinstance(inner.get("content"), list) else []
+            used = [b.get("name") for b in blocks if isinstance(b, dict) and str(b.get("type", "")).endswith("tool_use")]
+            if used:
+                self._refuse_tools({"used": used})
+                return
             texts = _extract_assistant_texts(msg)
             if texts:
                 self.turn_texts.extend(texts)
@@ -270,6 +286,8 @@ class EduSession:
             except asyncio.TimeoutError:
                 raise HTTPException(504, "Claude did not answer in time")
             self.last_used = time.monotonic()
+            if self.exposed:
+                raise HTTPException(503, "Education assistant isolation check failed")
             if self.turn_error:
                 raise HTTPException(502, self.turn_error)
             text = "\n\n".join(self.turn_texts).strip() or self.turn_result_text
@@ -327,8 +345,11 @@ async def _create_session(system_prompt: str) -> EduSession:
     await _reap_idle()
     async with _lock:
         if len(_sessions) >= MAX_SESSIONS:
-            oldest_sid = min(_sessions, key=lambda k: _sessions[k].last_used)
-            evicted = _sessions.pop(oldest_sid)
+            # Each process takes hundreds of megabytes of the memory the owner's chats live in: never evict a busy one.
+            idle = [k for k, v in _sessions.items() if not v.lock.locked()]
+            if not idle:
+                raise HTTPException(429, "The assistant is busy, try again in a minute")
+            evicted = _sessions.pop(min(idle, key=lambda k: _sessions[k].last_used))
         else:
             evicted = None
     if evicted is not None:

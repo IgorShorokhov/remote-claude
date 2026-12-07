@@ -21,7 +21,7 @@ COPY app/ ./app/
 COPY static/ ./static/
 COPY docker-entrypoint.sh /usr/local/bin/portal-entrypoint
 RUN chmod 755 /usr/local/bin/portal-entrypoint \
-    && install -d -o claude -g claude /home/claude/work /etc/agent-system /run/agent-portal /run/agent-host
+    && install -d -o claude -g claude /home/claude/work /etc/agent-system /run/agent-portal /run/agent-host /run/edu-ai
 USER claude
 ENTRYPOINT ["/usr/local/bin/portal-entrypoint"]
 CMD ["portal"]
