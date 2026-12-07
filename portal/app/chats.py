@@ -181,9 +181,11 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise _tm(e)
         titles = await asyncio.to_thread(load_titles)
         await asyncio.to_thread(ensure_temporary)
-        records = await asyncio.to_thread(chat_lifecycle.load)
         temp_id = temporary.sid()
         temp_live = live.get(temp_id)
+        if temp_live is None and await asyncio.to_thread(_temp_expired, temp_id):
+            await asyncio.to_thread(temporary.purge_safely, config.HISTORY_DIR, temp_id)
+        records = await asyncio.to_thread(chat_lifecycle.load)
         temp_record = records.get(temp_id, {})
         out = [{
             "id": temp_id,
@@ -197,6 +199,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
             "starting": bool(temp_live and temp_live["starting"]),
             "empty": False,
             "temporary": True,
+            "cleared": temp_record.get("cleared", 0),
+            "model": temp_record.get("model"),
         }]
         seen = {temp_id}
         for it in (await asyncio.to_thread(history.items))[:MAX_LIST]:

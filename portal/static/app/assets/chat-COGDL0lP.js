@@ -1,0 +1,1 @@
+import{t as e}from"./DesktopScreen-OstNioNB.js";import{f as t}from"./index-C0Y5qFsA.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`chat`,tab:t,active:r})}export{r as default};

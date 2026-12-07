@@ -70,6 +70,14 @@ def purge(history: Path, value: str) -> None:
     if side.is_dir() and not side.is_symlink():
         shutil.rmtree(side)
     found[0].unlink(missing_ok=True)
+    mark_cleared(value)
+
+
+def mark_cleared(value: str) -> None:
+    """Pages that show this chat compare the stamp and drop the messages that are gone."""
+    record = chat_lifecycle.load().get(value)
+    if record and record.get("cwd"):
+        chat_lifecycle.save(value, record.get("awake", False), record["cwd"], record.get("modified", time.time()), cleared=time.time())
 
 
 def purge_safely(history: Path, value: str) -> bool:

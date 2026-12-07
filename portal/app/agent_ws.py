@@ -49,6 +49,8 @@ async def bridge(ws: WebSocket, name: str) -> None:
         async def pump_out():
             nonlocal shown
             while True:
+                if agentctl.hub.get(name) is not chat:
+                    return  # the process was stopped or replaced: the page must reconnect, not keep writing to it
                 try:
                     await asyncio.wait_for(sub.wake.wait(), 1.0)
                 except asyncio.TimeoutError:
