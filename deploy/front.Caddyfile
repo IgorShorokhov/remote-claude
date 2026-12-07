@@ -1,0 +1,10 @@
+{
+	admin off
+	email {$ACME_EMAIL}
+}
+
+{$PORTAL_HOST} {
+	reverse_proxy caddy:8080 {
+		flush_interval -1
+	}
+}

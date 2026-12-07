@@ -10,8 +10,8 @@ import re
 from pathlib import Path
 from urllib.parse import parse_qs
 
-from .config import PORTAL_HOST, ROLES_FILE, STATIC_DIR, USERS_FILE
-from . import accounts, browser_bridge, features, chats, config, devices, ext, identity, memory_job, personal, presence, prompts, rustvy, rustvy_opencode, skills, speech, users, vpn
+from .config import PORTAL_ALT_HOSTS, PORTAL_HOST, ROLES_FILE, STATIC_DIR, USERS_FILE, WEB_DIST_DIR
+from . import accounts, browser_bridge, education_ai, features, chats, config, devices, ext, identity, memory_job, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, usage, users, vpn
 from .api import build_router
 from .history import HistoryIndex
 from .roles import RolesStore
@@ -47,7 +47,11 @@ def _file_hash(path: str, mtime_ns: int, size: int) -> str:
 
 
 def static_files() -> list[Path]:
-    return [p for p in sorted(STATIC_DIR.rglob("*")) if p.is_file()]
+    return [p for p in sorted(STATIC_DIR.rglob("*")) if p.is_file() and not _in_web_build(p)]
+
+
+def _in_web_build(path: Path) -> bool:
+    return path.relative_to(STATIC_DIR).parts[:1] == ("app",)
 
 
 def asset_hashes() -> dict[str, str]:
@@ -63,8 +67,8 @@ def asset_hashes() -> dict[str, str]:
 @functools.lru_cache(maxsize=1)
 def asset_version() -> str:
     h = hashlib.sha256()
-    for p in sorted(STATIC_DIR.rglob("*")):
-        if p.is_file() and p.suffix in (".js", ".css", ".html"):
+    for p in static_files():
+        if p.suffix in (".js", ".css", ".html"):
             h.update(str(p.relative_to(STATIC_DIR)).encode())
             h.update(p.read_bytes())
     return h.hexdigest()[:12]
@@ -107,11 +111,11 @@ def render_sw() -> bytes:
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    async with presence.lifespan(app), browser_bridge.lifespan(app):
+    async with presence.lifespan(app), browser_bridge.lifespan(app), usage.lifespan():
         yield
 
 
-def create_app(roles_file=None, host=None, users_file=None) -> FastAPI:
+def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> FastAPI:
     store = RolesStore(roles_file or ROLES_FILE)
     user_store = users.UsersStore(users_file or USERS_FILE)
     users.install(user_store)
@@ -133,11 +137,14 @@ def create_app(roles_file=None, host=None, users_file=None) -> FastAPI:
     app.include_router(skills.build_router())
     app.include_router(accounts.build_router(store))
     app.include_router(personal.build_router(identity.common, memory_job.status))
+    app.include_router(prefs.build_router())
     app.include_router(speech.build_router())
-    from . import backup_agent
+    from . import backup_agent, backup_opencode
     app.include_router(backup_agent.build_router())
+    app.include_router(backup_opencode.build_router())
     app.include_router(rustvy.build_router())  # Rustvy: every account, on the provider's Claude models
     app.include_router(rustvy_opencode.build_router())
+    app.include_router(education_ai.build_router())
 
     @app.get("/api/health")
     async def health():
@@ -161,6 +168,12 @@ def create_app(roles_file=None, host=None, users_file=None) -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     async def index():
+        if (WEB_DIST_DIR / "index.html").is_file():
+            return FileResponse(
+                WEB_DIST_DIR / "index.html",
+                media_type="text/html; charset=utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
         return Response(
             render_index(),
             media_type="text/html; charset=utf-8",
@@ -176,8 +189,10 @@ def create_app(roles_file=None, host=None, users_file=None) -> FastAPI:
         )
 
     app.mount("/static", PortalStatic(directory=STATIC_DIR), name="static")
+    if (WEB_DIST_DIR / "index.html").is_file():
+        app.mount("/app", PortalStatic(directory=WEB_DIST_DIR, html=True), name="web")
     app.add_middleware(
-        AuthMiddleware, roles=store, users=user_store, host=PORTAL_HOST if host is None else host
+        AuthMiddleware, roles=store, users=user_store, host=PORTAL_HOST if host is None else host, alt_hosts=PORTAL_ALT_HOSTS if alt_hosts is None else alt_hosts
     )
     return app
 

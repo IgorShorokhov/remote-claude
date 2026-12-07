@@ -1,7 +1,7 @@
 (function () {
   var P = window.Portal;
   var ALL = [
-    ["code", "Code Web"],
+    ["code", "Claude Code"],
     ["rustvy", "Rustvy · OpenCode"],
     ["backup", "API Agent"],
     ["console", "Console"],

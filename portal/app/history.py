@@ -3,13 +3,16 @@ import os
 import re
 import shutil
 import threading
+from itertools import islice
 from pathlib import Path
 
-from . import ownership, users
+from . import ownership
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MAX_FILES = 5000
 SERVICE_FOLDER = "-agent-portal-memory-job"  # the nightly memory run, never a chat
+TITLE_FOLDER = "-agent-portal-title-job"  # the chat namer, never a chat
+EDUCATION_FOLDER = "-education-ai"  # isolated education assistant sandbox, never a user chat
 MAX_LINES = 80
 MAX_BYTES = 262144
 MAX_LINE = 65536
@@ -144,34 +147,43 @@ class HistoryIndex:
         self._texts: dict[str, tuple[tuple[int, int], list[str]]] = {}
         self._lock = threading.Lock()
 
-    def _files(self) -> list[tuple[str, str, os.stat_result]]:
-        out = []
+    def transcripts(self, *, subagents=False):
         try:
             dirs = list(os.scandir(self.base))
         except OSError:
-            return out
+            return
         for d in dirs:
             try:
-                if d.is_symlink() or not d.is_dir(follow_symlinks=False) or d.name.endswith(SERVICE_FOLDER):
+                if not d.is_dir(follow_symlinks=False) or d.name.endswith((SERVICE_FOLDER, TITLE_FOLDER, EDUCATION_FOLDER)):
                     continue
-                with os.scandir(d.path) as it:
-                    for e in it:
-                        if not e.name.endswith(".jsonl") or e.is_symlink():
+                with os.scandir(d.path) as files:
+                    for entry in files:
+                        try:
+                            sid = entry.name.removesuffix('.jsonl')
+                            if sid != entry.name and UUID_RE.fullmatch(sid) and entry.is_file(follow_symlinks=False):
+                                yield sid, entry.path, entry.stat(follow_symlinks=False)
+                            elif subagents and UUID_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                                folder = Path(entry.path) / 'subagents'
+                                if folder.is_symlink() or not folder.is_dir():
+                                    continue
+                                with os.scandir(folder) as agents:
+                                    for agent in agents:
+                                        if agent.name.startswith('agent-') and agent.name.endswith('.jsonl') and agent.is_file(follow_symlinks=False):
+                                            yield entry.name, agent.path, agent.stat(follow_symlinks=False)
+                        except OSError:
                             continue
-                        sid = e.name[:-6]
-                        if not UUID_RE.fullmatch(sid) or not e.is_file(follow_symlinks=False):
-                            continue
-                        out.append((sid, e.path, e.stat(follow_symlinks=False)))
-                        if len(out) >= MAX_FILES:
-                            return out
             except OSError:
                 continue
-        return out
+
+    def _files(self) -> list[tuple[str, str, os.stat_result]]:
+        return list(islice(self.transcripts(), MAX_FILES))
 
     def items(self) -> list[dict]:
+        from . import temporary
         with self._lock:
             res = self._items()
-        return [i for i in res if ownership.owns(i["id"], i["cwd"])]
+        hidden = temporary.sid()
+        return [i for i in res if i["id"] != hidden and ownership.owns(i["id"], i["cwd"])]
 
     def texts(self, path: str) -> list[str]:
         try:

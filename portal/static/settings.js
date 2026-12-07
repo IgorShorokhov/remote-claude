@@ -4,6 +4,8 @@
   var P = window.Portal, el = P.el;
   var PAGES = [
     { id: 'appearance', title: 'Appearance', group: 'Personal', icon: 'M12 3a9 9 0 1 0 0 18c1.1 0 2-.9 2-2 0-.5-.2-1-.5-1.3-.3-.4-.5-.8-.5-1.3 0-1.1.9-2 2-2h2.4A4.6 4.6 0 0 0 21 9.8C21 6 17 3 12 3m-5.5 9a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3m3-4a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3m5 0a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3' },
+    { id: 'usage', title: 'Usage analytics', group: 'Personal', builtin: true, icon: 'M5 20V10h3v10H5m5.5 0V4h3v16h-3m5.5 0v-7h3v7h-3' },
+    { id: 'navigation', title: 'Sidebar', group: 'Personal', builtin: true, icon: 'M4 6h16M4 12h10M4 18h16' },
     { id: 'instructions', title: 'System instructions', group: 'Personal' },
     { id: 'memory', title: 'Memory', group: 'Personal' },
     { id: 'devices', title: 'Computers', group: 'Personal' },
@@ -19,6 +21,9 @@
   var MODES = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
   var section, nav, body, panes = {}, current = null, shown = false;
 
+  // Pages the Settings module owns itself, besides Appearance: they are not sections of the sidebar.
+  function builtin(id) { return id === 'usage' ? P.usageStats : id === 'navigation' ? P.navSettings : null; }
+
   function svg(d) {
     var s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('aria-hidden', 'true');
@@ -28,7 +33,7 @@
   }
   function available() {
     var allowed = P.allowedTabs || [];
-    return PAGES.filter(function (p) { return p.id === 'appearance' || (allowed.indexOf(p.id) >= 0 && P.tabs[p.id]); });
+    return PAGES.filter(function (p) { return p.id === 'appearance' || p.builtin || (allowed.indexOf(p.id) >= 0 && P.tabs[p.id]); });
   }
 
   function paintNav() {
@@ -86,25 +91,27 @@
     var list = available();
     if (!list.some(function (p) { return p.id === id; })) id = 'appearance';
     if (current && current !== id && panes[current]) {
-      if (P.tabs[current] && P.tabs[current].onHide) P.tabs[current].onHide();
+      var old = builtin(current) || P.tabs[current];
+      if (old && old.onHide) old.onHide();
       panes[current].hidden = true;
     }
     if (!panes[id]) {
       var pane = el('div', { class: 'settings-pane', 'data-tab': id });
       body.appendChild(pane);
       panes[id] = pane;
-      if (id === 'appearance') appearance(pane); else P.tabs[id].init(pane);
+      if (id === 'appearance') appearance(pane); else (builtin(id) || P.tabs[id]).init(pane);
     }
     panes[id].hidden = false;
     current = id;
     try { sessionStorage.setItem('portal-settings-page', id); } catch (e) {}
     nav.querySelectorAll('.settings-link').forEach(function (b) { b.setAttribute('aria-current', b.dataset.page === id ? 'page' : 'false'); });
-    if (id !== 'appearance' && P.tabs[id].onShow) P.tabs[id].onShow();
+    var host = builtin(id) || P.tabs[id];
+    if (id !== 'appearance' && host.onShow) host.onShow();
     // app.js and the menu write #settings and the page title after onShow; this page's own address and title go in once they are done.
     var page = list.filter(function (p) { return p.id === id; })[0];
     setTimeout(function () {
       if (!shown || current !== id) return;
-      try { history.replaceState(null, '', '#' + (id === 'appearance' ? 'settings' : id)); } catch (e) {}
+      try { history.replaceState(null, '', '#' + (id === 'appearance' || builtin(id) ? 'settings' : id)); } catch (e) {}
       var title = document.getElementById('page-title');
       if (title && page) title.textContent = 'Settings · ' + page.title;
     }, 0);
@@ -135,7 +142,8 @@
     },
     onHide: function () {
       shown = false;
-      if (current && current !== 'appearance' && P.tabs[current] && P.tabs[current].onHide) P.tabs[current].onHide();
+      var cur = current && (builtin(current) || P.tabs[current]);
+      if (current && current !== 'appearance' && cur && cur.onHide) cur.onHide();
     }
   };
 })();

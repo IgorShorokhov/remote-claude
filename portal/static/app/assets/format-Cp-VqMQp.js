@@ -1,0 +1,1 @@
+function e(e){return e instanceof Error?e.message:String(e)}function t(e){return e>=1048576?(e/1048576).toFixed(1)+` MB`:e>=1024?Math.round(e/1024)+` KB`:e+` B`}function n(e){return e?new Date(e*1e3).toLocaleString(`ru-RU`,{day:`2-digit`,month:`2-digit`,hour:`2-digit`,minute:`2-digit`}):``}export{t as n,e as r,n as t};

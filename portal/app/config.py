@@ -3,9 +3,14 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
+WEB_DIST_DIR = Path(os.environ.get("PORTAL_WEB_DIST", str(STATIC_DIR / "app")))
 ROLES_FILE = Path(os.environ.get("PORTAL_ROLES_FILE", "/etc/agent-system/roles.txt"))
 USERS_FILE = Path(os.environ.get("PORTAL_USERS_FILE", str(ROLES_FILE)))
 PORTAL_HOST = os.environ.get("PORTAL_HOST", "")
+ALLOW_HTTP = os.environ.get("PORTAL_ALLOW_HTTP", "0") == "1"
+PORTAL_ALT_HOSTS = tuple(
+    h.strip().lower() for h in os.environ.get("PORTAL_ALT_HOSTS", "").split(",") if h.strip()
+)
 ROLE_NAMES = ("admin", "user")
 # The account that owns the server: the only admin, the one who gets owner-only sections. Set by the installer on other servers.
 OWNER_EMAIL = os.environ.get("PORTAL_OWNER_EMAIL", "owner@example.invalid").strip().lower()
@@ -41,12 +46,10 @@ TMUX_BIN = os.environ.get("PORTAL_TMUX_BIN", "tmux")
 TMUX_SOCKET = os.environ.get("PORTAL_TMUX_SOCKET", f"/tmp/tmux-{os.getuid()}/default")
 CLAUDE_BIN = os.environ.get("PORTAL_CLAUDE_BIN", "claude")
 HISTORY_DIR = Path(os.environ.get("PORTAL_HISTORY_DIR", str(HOME / ".claude" / "projects")))
-MAX_CLAUDE_SESSIONS = 3  # running Claude chats per account
-MAX_CLAUDE_SESSIONS_OWNER = 5  # the owner's account: 2 more than the others
-MAX_CLAUDE_TOTAL = 20  # safety cap for the whole server
+MAX_CLAUDE_TOTAL = 100
 CHAT_IDLE_SECONDS = 60 * 60
 PRUNE_INTERVAL = 6 * 60 * 60
-MAX_TOTAL_SESSIONS = 12
+MAX_TOTAL_SESSIONS = 100
 MAX_TERM_CLIENTS = 8
 
 # Chats run as Claude Code processes spoken to in stream-json ("agent") or as tmux terminals ("tmux", the old way, kept for rollback).

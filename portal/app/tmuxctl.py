@@ -6,7 +6,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import agentctl, config, fsroots, identity, ownership, users
+from . import agentctl, config, fsroots, identity, ownership, temporary, users
 from .errors import TmuxError
 
 NAME_NEW_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
@@ -56,7 +56,10 @@ async def run(*args: str, timeout: float = 5.0) -> tuple[int, str]:
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout)
     except asyncio.TimeoutError:
-        proc.kill()
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass  # it ended by itself in the moment between the timeout and the kill
         await proc.wait()
         raise TmuxError(504, "tmux not responding")
     return proc.returncode, out.decode("utf-8", "replace")
@@ -216,7 +219,7 @@ async def _claude_total(items: list[dict]) -> int:
 
 
 def session_limit():
-    return config.MAX_CLAUDE_SESSIONS_OWNER if identity.sender() == identity.OWNER else config.MAX_CLAUDE_SESSIONS
+    return config.MAX_CLAUDE_TOTAL
 
 
 async def create(
@@ -228,99 +231,105 @@ async def create(
     model: str | None = None,
     effort: str | None = None,
 ) -> None:
-    who = identity.sender()
-
     async with _lock:
-        items = await require_server(all_users=True)
-        if any(i["name"] == name for i in items):
-            raise TmuxError(409, "session exists")
-        if len(items) >= config.MAX_TOTAL_SESSIONS:
-            raise TmuxError(409, f"{len(items)} sessions already, limit {config.MAX_TOTAL_SESSIONS}")
-        if start_claude:
-            running = await occupied_names(items)
-            mine = running & {i["name"] for i in await list_sessions() or []}
-            limit = session_limit()
-            if len(mine) >= limit:
-                raise TmuxError(409, f"{len(mine)} of {limit} chats are already running for your account. "
-                                     "Put one to sleep and try again.")
-            if len(running) >= config.MAX_CLAUDE_TOTAL:
-                raise TmuxError(409, f"The server is already running {len(running)} of {config.MAX_CLAUDE_TOTAL} Claude sessions. "
-                                     "Try again when one goes to sleep.")
-        if start_claude and config.CHAT_MODE == "agent":
-            await _create_agent(name, cwd, command or [config.CLAUDE_BIN], tag, model, effort, who)
-            return
-        rc, out = await run(
-            "new-session", "-d", "-s", esc(name), "-c", esc(cwd),
-            "-e", "TERM=xterm-256color", "-e", "COLORTERM=truecolor",
-            "-e", "PORTAL_USER=" + users.uid(),
-            "-e", "PULSE_SERVER=unix:" + config.PULSE_SOCKET,
-        )
-        if rc != 0:
-            raise TmuxError(500, "could not create session")
-        rc, _ = await run("set-option", "-t", f"={name}:", "mouse", "off")
-        if rc != 0:
+        await _create_unlocked(name, cwd, start_claude, command, tag, model, effort)
+
+
+async def _create_unlocked(
+    name: str,
+    cwd: str,
+    start_claude: bool,
+    command: list[str] | None = None,
+    tag: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+) -> None:
+    who = identity.sender()
+    items = await require_server(all_users=True)
+    if any(i["name"] == name for i in items):
+        raise TmuxError(409, "session exists")
+    if len(items) >= config.MAX_TOTAL_SESSIONS:
+        raise TmuxError(409, f"{len(items)} sessions already, limit {config.MAX_TOTAL_SESSIONS}")
+    if start_claude:
+        running = await occupied_names(items)
+        if len(running) >= config.MAX_CLAUDE_TOTAL:
+            raise TmuxError(409, f"The server is already running {len(running)} of {config.MAX_CLAUDE_TOTAL} Claude sessions. "
+                                 "Try again when one goes to sleep.")
+    if start_claude and config.CHAT_MODE == "agent":
+        await _create_agent(name, cwd, command or [config.CLAUDE_BIN], tag, model, effort, who)
+        return
+    rc, out = await run(
+        "new-session", "-d", "-s", esc(name), "-c", esc(cwd),
+        "-e", "TERM=xterm-256color", "-e", "COLORTERM=truecolor",
+        "-e", "PORTAL_USER=" + users.uid(),
+        "-e", "PULSE_SERVER=unix:" + config.PULSE_SOCKET,
+    )
+    if rc != 0:
+        raise TmuxError(500, "could not create session")
+    rc, _ = await run("set-option", "-t", f"={name}:", "mouse", "off")
+    if rc != 0:
+        await run("kill-session", "-t", f"={name}")
+        raise TmuxError(500, "could not configure session")
+    rc, _ = await run("set-option", "-t", f"={name}:", "@portal_user", users.uid())
+    if rc == 0:
+        rc, _ = await run("set-option", "-t", f"={name}:", "@portal_sender", who)
+    if rc == 0 and users.login.get():
+        rc, _ = await run("set-option", "-t", f"={name}:", "@portal_login", users.login.get())
+    if rc != 0:
+        await run("kill-session", "-t", f"={name}")
+        raise TmuxError(500, "could not tag session")
+    rc, out = await run("display-message", "-p", "-t", f"={name}:", "#{pane_current_path}")
+    actual = out.strip()
+    ok = False
+    if rc == 0 and actual and users.path_allowed(actual):
+        real = Path(os.path.realpath(actual))
+        ok = any(fsroots.inside(real, r) for r in fsroots.real_roots(config.PORTAL_ROOTS))
+        if not ok:
+            ok = real == Path(cwd) and fsroots.inside(real, config.HOME.resolve())
+    if not ok:
+        await run("kill-session", "-t", f"={name}")
+        raise TmuxError(403, "session folder not allowed")
+    if tag:
+        try:
+            await asyncio.to_thread(ownership.claim, tag)
+        except (OSError, ValueError):
             await run("kill-session", "-t", f"={name}")
-            raise TmuxError(500, "could not configure session")
-        rc, _ = await run("set-option", "-t", f"={name}:", "@portal_user", users.uid())
-        if rc == 0:
-            rc, _ = await run("set-option", "-t", f"={name}:", "@portal_sender", who)
-        if rc == 0 and users.login.get():
-            rc, _ = await run("set-option", "-t", f"={name}:", "@portal_login", users.login.get())
+            raise TmuxError(503, "could not save chat ownership")
+        rc, _ = await run("set-option", "-t", f"={name}:", "@resume_sid", tag)
         if rc != 0:
             await run("kill-session", "-t", f"={name}")
             raise TmuxError(500, "could not tag session")
-        rc, out = await run("display-message", "-p", "-t", f"={name}:", "#{pane_current_path}")
-        actual = out.strip()
-        ok = False
-        if rc == 0 and actual and users.path_allowed(actual):
-            real = Path(os.path.realpath(actual))
-            ok = any(fsroots.inside(real, r) for r in fsroots.real_roots(config.PORTAL_ROOTS))
-            if not ok:
-                ok = real == Path(cwd) and fsroots.inside(real, config.HOME.resolve())
-        if not ok:
+    if start_claude:
+        for key in ('@portal_started_at', '@portal_last_used'):
+            rc, _ = await run('set-option', '-t', f'={name}:', key, str(time.time()))
+            if rc:
+                await run('kill-session', '-t', f'={name}')
+                raise TmuxError(500, 'Could not save runtime activity')
+        _recent_claude[name] = time.monotonic()
+        if model is not None:
+            choices = [("@portal_model", model), ("@portal_model_state", "launch_requested")]
+            if effort is not None:
+                choices.append(("@portal_effort", effort))
+            for key, value in choices:
+                rc, _ = await run("set-option", "-t", f"={name}:", key, value)
+                if rc != 0:
+                    await run("kill-session", "-t", f"={name}")
+                    _recent_claude.pop(name, None)
+                    raise TmuxError(500, "could not save model choice")
+        try:
+            text = shlex.join(identity.with_identity(command or [config.CLAUDE_BIN], who))
+        except OSError:
+            _recent_claude.pop(name, None)
             await run("kill-session", "-t", f"={name}")
-            raise TmuxError(403, "session folder not allowed")
-        if tag:
-            try:
-                await asyncio.to_thread(ownership.claim, tag)
-            except (OSError, ValueError):
-                await run("kill-session", "-t", f"={name}")
-                raise TmuxError(503, "could not save chat ownership")
-            rc, _ = await run("set-option", "-t", f"={name}:", "@resume_sid", tag)
-            if rc != 0:
-                await run("kill-session", "-t", f"={name}")
-                raise TmuxError(500, "could not tag session")
-        if start_claude:
-            for key in ('@portal_started_at', '@portal_last_used'):
-                rc, _ = await run('set-option', '-t', f'={name}:', key, str(time.time()))
-                if rc:
-                    await run('kill-session', '-t', f'={name}')
-                    raise TmuxError(500, 'Could not save runtime activity')
-            _recent_claude[name] = time.monotonic()
-            if model is not None:
-                choices = [("@portal_model", model), ("@portal_model_state", "launch_requested")]
-                if effort is not None:
-                    choices.append(("@portal_effort", effort))
-                for key, value in choices:
-                    rc, _ = await run("set-option", "-t", f"={name}:", key, value)
-                    if rc != 0:
-                        await run("kill-session", "-t", f"={name}")
-                        _recent_claude.pop(name, None)
-                        raise TmuxError(500, "could not save model choice")
-            try:
-                text = shlex.join(identity.with_identity(command or [config.CLAUDE_BIN], who))
-            except OSError:
-                _recent_claude.pop(name, None)
-                await run("kill-session", "-t", f"={name}")
-                raise TmuxError(503, "Could not prepare the chat instructions; slot released")
+            raise TmuxError(503, "Could not prepare the chat instructions; slot released")
 
-            rc, _ = await run("send-keys", "-t", f"={name}:", "-l", text)
-            if rc == 0:
-                rc, _ = await run("send-keys", "-t", f"={name}:", "Enter")
-            if rc != 0:
-                _recent_claude.pop(name, None)
-                await run("kill-session", "-t", f"={name}")
-                raise TmuxError(500, "Claude Code not started; slot released")
+        rc, _ = await run("send-keys", "-t", f"={name}:", "-l", text)
+        if rc == 0:
+            rc, _ = await run("send-keys", "-t", f"={name}:", "Enter")
+        if rc != 0:
+            _recent_claude.pop(name, None)
+            await run("kill-session", "-t", f"={name}")
+            raise TmuxError(500, "Claude Code not started; slot released")
 
 
 async def _create_agent(name, cwd, command, tag, model, effort, who) -> None:

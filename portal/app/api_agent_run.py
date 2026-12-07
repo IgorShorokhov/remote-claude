@@ -12,6 +12,7 @@ import time
 import httpx
 
 from . import api_agent_tools as tools
+from . import provider_errors
 
 # Without it the provider applied its own default (32 768 for Claude), and a big file written in one tool call was cut in half (19 Nov 2026).
 MAX_OUTPUT_TOKENS = 64_000
@@ -30,9 +31,10 @@ RUNS_LOCK = threading.Lock()
 
 
 class ProviderError(Exception):
-    def __init__(self, text, retry=False):
+    def __init__(self, text, retry=False, status=None):
         super().__init__(text)
         self.retry = retry
+        self.status = status  # the provider's HTTP status, when it sent one
 
 
 class Run:
@@ -96,6 +98,11 @@ def history(rows):
 
     for row in rows:
         kind, extra = row['kind'], row['extra']
+        if kind == 'compact':
+            messages.clear(); step = None; last = None; open_calls.clear(); held.clear()
+            if (row.get('text') or '').strip():
+                messages.append({'role': 'user', 'content': 'Previous conversation summary (earlier messages were compacted):\n' + row['text'].strip()})
+            continue
         if kind == 'user':
             if open_calls:
                 held.append({'role': 'user', 'content': row['text']})
@@ -171,9 +178,10 @@ def stream(post, payload, run):
     with post(payload) as response:
         code = response.status_code
         if code == 400:
-            raise ProviderError('The provider refused the request: ' + response.read()[:300].decode('utf-8', 'replace'))
+            raise ProviderError('The provider refused the request: ' + provider_errors.scrub(response.read()[:300].decode('utf-8', 'replace')), status=400)
         if code != 200:
-            raise ProviderError(f'The provider answered HTTP {code}.', retry=code in (408, 409, 429) or code >= 500)
+            verdict = provider_errors.describe(code)
+            raise ProviderError(verdict.message, retry=verdict.retry, status=code)
         if 'event-stream' not in response.headers.get('content-type', ''):
             return whole(response.read(), run)
         for line in response.iter_lines():
@@ -189,7 +197,7 @@ def stream(post, payload, run):
             except ValueError:
                 continue
             if chunk.get('error'):
-                raise ProviderError('The provider stopped the reply: ' + str(chunk['error'])[:300], retry=not got)
+                raise ProviderError('The provider stopped the reply: ' + provider_errors.scrub(str(chunk['error'])[:300]), retry=not got)
             usage = chunk.get('usage') or usage
             for choice in chunk.get('choices') or []:
                 if choice.get('finish_reason') == 'length':
@@ -353,15 +361,19 @@ def work(run, request, save, prompt, root, ask):
 
 
 def step_with_retry(run, post, payload):
+    last = None
     for attempt, wait in enumerate(RETRY_WAITS + (None,)):
         try:
             return stream(post, payload, run)
         except (httpx.HTTPError, ProviderError) as error:
+            last = error
             retry = isinstance(error, httpx.HTTPError) or error.retry
-            if isinstance(error, ProviderError) and 'refused' in str(error) and 'reasoning_effort' in payload:
+            # A 400 that names the field is the provider saying this model does not take it: drop the field and ask again.
+            # The test is the status, not the words of the message: a refused key must never take this path.
+            if isinstance(error, ProviderError) and error.status == 400 and 'reasoning_effort' in payload:
                 payload = {k: v for k, v in payload.items() if k != 'reasoning_effort'}  # a model without effort levels
                 continue
-            if isinstance(error, ProviderError) and 'refused' in str(error) and 'max_tokens' in str(error) and 'max_tokens' in payload:
+            if isinstance(error, ProviderError) and error.status == 400 and 'max_tokens' in str(error) and 'max_tokens' in payload:
                 payload = {k: v for k, v in payload.items() if k != 'max_tokens'}  # a model with a lower output ceiling
                 continue
             if not retry or wait is None or run.text:
@@ -369,4 +381,40 @@ def step_with_retry(run, post, payload):
             run.state = 'retrying'
             if run.cancel.wait(wait):
                 raise tools.Stopped()
-    raise ProviderError('The provider did not answer.')
+    # Out of attempts: the last real answer from the provider is what the person needs to see, not a generic line.
+    raise last if isinstance(last, ProviderError) else ProviderError('The provider did not answer.')
+
+
+def compact(key, model, effort, rows, instructions, save, ask, scrub=lambda text: text):
+    with RUNS_LOCK:
+        if running(key):
+            return None
+        run = Run(key, 'compact')
+        run.state = 'compacting'
+        RUNS[key] = run
+
+    def work():
+        try:
+            prior = history(rows)
+            if not prior:
+                raise RuntimeError('Nothing to compact yet')
+            prompt = 'Summarise the conversation above so the next turn can continue seamlessly with full context of decisions, files, commands, and pending tasks.'
+            if instructions:
+                prompt += ' Keep especially: ' + instructions
+            payload = {'model': model, 'messages': prior + [{'role': 'user', 'content': prompt}], 'max_tokens': 4096}
+            if effort:
+                payload['reasoning_effort'] = effort
+            data = ask(payload)
+            msg = ((data or {}).get('choices') or [{}])[0].get('message') or {}
+            summary = scrub(str(msg.get('content') or '')).strip()
+            if not summary:
+                raise RuntimeError('Compaction returned an empty summary')
+            save('compact', summary, None)
+        except Exception as error:
+            save('turn_error', scrub(str(error) or 'Compaction failed'), {'reason': scrub(str(error) or 'Compaction failed')})
+        finally:
+            run.closed = True
+
+    run.thread = threading.Thread(target=work, daemon=True)
+    run.thread.start()
+    return run

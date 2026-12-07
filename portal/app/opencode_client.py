@@ -7,13 +7,12 @@ from pathlib import Path
 import httpx
 from fastapi import HTTPException
 
-from . import backup_agent, config, users
+from . import backup_agent, config, provider_errors, rustvy
 
 
 PROVIDER = "rustvy"
 VERSION = "2.3.2"
 _lock = threading.Lock()
-_cached = None
 
 
 def root() -> Path:
@@ -52,17 +51,34 @@ def client(timeout=30) -> httpx.Client:
     return httpx.Client(base_url=base_url(), auth=auth(), timeout=timeout, trust_env=False, follow_redirects=False)
 
 
+def _secrets() -> tuple[str, ...]:
+    found = []
+    for fn in (rustvy.transport_key, backup_agent.transport_key):
+        try:
+            found.append(fn())
+        except HTTPException:
+            pass
+    return tuple(found)
+
+
 def error(response: httpx.Response) -> HTTPException:
+    code = response.status_code
+    if code in (401, 403):
+        return HTTPException(502, f"OpenCode refused the portal's own login (HTTP {code}). The rustvy-opencode service needs a restart.")
+    body = None
     try:
         body = response.json()
+    except ValueError:
+        pass
+    detail = None
+    if isinstance(body, dict):
         detail = body.get("message") or body.get("error") or body.get("detail")
         if isinstance(detail, dict):
             detail = detail.get("message")
-    except ValueError:
-        detail = None
     if not isinstance(detail, str) or not detail:
-        detail = f"OpenCode HTTP {response.status_code}"
-    return HTTPException(502 if response.status_code >= 500 else response.status_code, detail[:1200])
+        detail = f"OpenCode HTTP {code}"
+    detail = provider_errors.scrub(detail, _secrets())[:1200]
+    return HTTPException(502 if code >= 500 else code, detail)
 
 
 def request(method: str, path: str, payload=None, timeout=30, envelope=False):
@@ -75,7 +91,10 @@ def request(method: str, path: str, payload=None, timeout=30, envelope=False):
         raise error(response)
     if response.status_code == 204 or not response.content:
         return None
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        raise HTTPException(502, "OpenCode answered in a format the portal does not understand.") from None
     if envelope:
         return data
     return data.get("data", data) if isinstance(data, dict) else data
@@ -89,30 +108,32 @@ def ready() -> bool:
         return False
 
 
-def models(directory: str | None = None) -> list[dict]:
-    params = {"location[directory]": directory} if directory else None
+def models(directory: str | None = None, provider: str | None = None) -> list[dict]:
     path = "/api/model"
     if directory:
         path += "?" + httpx.QueryParams({"location[directory]": directory})
-    return request("GET", path)
+    items = request("GET", path) or []
+    if provider:
+        return [m for m in items if isinstance(m, dict) and m.get("providerID") == provider]
+    return items
 
 
-def model_ref(model: str, effort: str | None) -> dict:
-    provider, sep, name = model.partition("/")
-    if sep and provider == PROVIDER:
+def model_ref(model: str, effort: str | None, provider: str = PROVIDER) -> dict:
+    prov, sep, name = model.partition("/")
+    if sep and prov == provider:
         model = name
-    ref = {"providerID": PROVIDER, "id": model}
+    ref = {"providerID": provider, "id": model}
     if effort:
         ref["variant"] = effort
     return ref
 
 
-def provider_settings() -> dict:
+def provider_settings(provider: str = PROVIDER) -> dict:
     config_file = Path(os.environ.get("PORTAL_OPENCODE_CONFIG", str(root() / "config" / "opencode" / "opencode.jsonc")))
     try:
         data = json.loads(config_file.read_text())
         providers = data.get("providers") or {}
-        settings = providers.get(PROVIDER, {}).get("settings") or {}
+        settings = providers.get(provider, {}).get("settings") or {}
         base = settings.get("baseURL")
         if not isinstance(base, str) or not base.startswith(("https://", "http://127.0.0.1:", "http://localhost:")):
             raise ValueError("baseURL")
@@ -124,12 +145,59 @@ def provider_settings() -> dict:
         raise HTTPException(503, "OpenCode provider configuration is unavailable") from None
 
 
-def sync_provider() -> bool:
-    settings = provider_settings()
-    configured = os.environ["PORTAL_OPENCODE_PROVIDER_URL"] if os.environ.get("PORTAL_OPENCODE_TEST_PROVIDER") == "1" else backup_agent.provider_config()["base_url"]
-    if settings["base_url"] != configured:
-        raise HTTPException(503, "OpenCode and API Agent use different provider addresses; run the OpenCode service setup again")
-    key = backup_agent.transport_key()
+def _configured_url(provider: str) -> str:
+    test_provider = os.environ.get("PORTAL_OPENCODE_TEST_PROVIDER") == "1"
+    if provider == "backup":
+        if test_provider and os.environ.get("PORTAL_BACKUP_OPENCODE_PROVIDER_URL"):
+            return os.environ["PORTAL_BACKUP_OPENCODE_PROVIDER_URL"]
+        return backup_agent.provider_config()["base_url"]
+    if test_provider:
+        return os.environ["PORTAL_OPENCODE_PROVIDER_URL"]
+    return rustvy.provider_config()["base_url"]
+
+
+def _models_changed(provider: str) -> bool:
+    if provider != PROVIDER:
+        return False
+    config_file = Path(os.environ.get("PORTAL_OPENCODE_CONFIG", str(root() / "config" / "opencode" / "opencode.jsonc")))
+    try:
+        configured = set(json.loads(config_file.read_text())["providers"][provider]["models"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    listed = {row["id"] for row in rustvy.available()}
+    return bool(listed) and listed != configured
+
+
+def _rebuild_config() -> None:
+    from . import opencode_setup
+    rows = None
+    backup_rows = None
+    try:
+        rows = rustvy.available() or None
+    except HTTPException:
+        rows = None
+    if backup_agent.key_path().exists():
+        try:
+            ids = backup_agent.available_models()
+            backup_rows = backup_agent.catalog(ids) if ids else None
+        except HTTPException:
+            backup_rows = None
+    opencode_setup.write(rows, backup_rows=backup_rows)
+
+
+def sync_provider(provider: str = PROVIDER) -> bool:
+    store = backup_agent if provider == "backup" else rustvy
+    key = store.transport_key()
+    configured = _configured_url(provider)
+    try:
+        settings = provider_settings(provider)
+    except HTTPException:
+        settings = None
+    if settings is None or settings["base_url"] != configured or _models_changed(provider):
+        _rebuild_config()
+        if ready():
+            request("POST", "/api/location/reload", timeout=60)
+        return True
     reference = settings["key_setting"]
     if reference.startswith("{env:") and reference.endswith("}"):
         os.environ[reference[5:-1]] = key
@@ -157,11 +225,12 @@ def session(sid: str) -> dict:
     return request("GET", f"/api/session/{sid}")
 
 
-def create_session(title: str, directory: str, model: str, effort: str | None, uid: str, chat_id: str) -> dict:
+def create_session(title: str, directory: str, model: str, effort: str | None, uid: str, chat_id: str,
+                   provider: str = PROVIDER) -> dict:
     payload = {
         "title": title,
         "location": {"directory": directory},
-        "model": model_ref(model, effort),
+        "model": model_ref(model, effort, provider=provider),
         "metadata": {"portal_uid": uid, "rustvy_opencode_sid": chat_id},
     }
     return request("POST", "/api/session", payload, timeout=60)
@@ -210,8 +279,8 @@ def rename(sid: str, title: str) -> None:
     request("PATCH", f"/api/session/{sid}", {"title": title})
 
 
-def switch_model(sid: str, model: str, effort: str | None) -> None:
-    request("POST", f"/api/session/{sid}/model", {"model": model_ref(model, effort)})
+def switch_model(sid: str, model: str, effort: str | None, provider: str = PROVIDER) -> None:
+    request("POST", f"/api/session/{sid}/model", {"model": model_ref(model, effort, provider=provider)})
 
 
 def compact(sid: str) -> dict:

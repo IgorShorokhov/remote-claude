@@ -8,7 +8,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 import uuid
@@ -16,6 +15,7 @@ from collections import deque
 
 from . import config, models, users
 from .errors import TmuxError
+from .tasks import keep
 
 log = logging.getLogger(__name__)
 
@@ -277,7 +277,7 @@ class Chat:
         await self.touch()
         # The page confirms delivery by finding the message in the saved history; do not leave that to the first reply.
         # Claude saves it a few seconds later (2.8 s measured, longer on a big context), so keep telling the page for half a minute.
-        asyncio.create_task(self.nudge(self.turn_id))
+        keep(asyncio.create_task(self.nudge(self.turn_id)))
 
     async def nudge(self, turn):
         await asyncio.sleep(0.4)
@@ -379,14 +379,7 @@ class Chat:
 
     # --- model, effort, compact -----------------------------------------------------------------------------------------------
     def menu(self):
-        rows, seen = [], set()
-        for entry in self.models:
-            value = entry.get("value")
-            ident = value if value in ("default", "opusplan") else (entry.get("resolvedModel") or value)
-            if not isinstance(ident, str) or ident in seen:
-                continue
-            seen.add(ident)
-            rows.append({"id": ident, "label": entry.get("displayName") or ident, "position": len(rows) + 1, "enabled": True})
+        rows = models.merge_rows(self.models)
         chosen = self.meta.get("model") or self.current_model or "default"
         effort = self.meta.get("effort") or None
         return {"models": rows, "selected": chosen, "checked": chosen, "effort": effort, "total": len(rows), "source": "claude_agent"}
@@ -394,6 +387,10 @@ class Chat:
     async def operate(self, model=None, effort=None):
         if self.working:
             raise TmuxError(409, "Claude must be idle")
+        # A level the model does not take is refused here, before the CLI is asked: the CLI would answer with its own error.
+        target = model or self.meta.get("model") or self.current_model
+        if effort is not None and models.efforts_for(target) and effort not in models.efforts_for(target):
+            raise TmuxError(400, f"{models.label(target)} does not take the {effort} effort level")
         if model is not None:
             await self.request("set_model", model=model)
             self.meta["model"] = model
@@ -482,6 +479,8 @@ class Hub:
             for info in procs:
                 if not self.connected:
                     return
+                if (info.get("meta") or {}).get("service") == "education":
+                    continue
                 await self.adopt(info)
 
     async def keep(self):
@@ -508,7 +507,7 @@ class Hub:
         newest = info.get("seq") if isinstance(info.get("seq"), int) else 0
         reply = await self.send({"op": "attach", "name": name, "after": max(chat.seq, newest - REPLAY_LINES)})
         if reply.get("ok") and chat.alive and not chat.models and not chat.loading:
-            asyncio.create_task(chat.load_models())
+            keep(asyncio.create_task(chat.load_models()))
 
     async def read(self, reader, writer):
         try:
@@ -579,10 +578,19 @@ class Hub:
         if kind in RATE_KINDS and isinstance(info.get("utilization"), (int, float)):
             self.rate[kind] = {"used_percentage": info["utilization"] * (100 if info["utilization"] <= 1 else 1),
                                "resets_at": info.get("resetsAt"), "seen": time.time()}
+            from . import usage
+            if time.time() - usage._mem["at"] > 30:
+                best = usage.freshest()
+                if best and best[2] == "claude_agent":
+                    usage.remember(best[0])
 
     # --- the operations the rest of the portal uses ---------------------------------------------------------------------------
     def visible(self, all_users=False):
-        return [c for c in self.chats.values() if all_users or users.owns_session(c.meta.get("owner", ""))]
+        return [
+            c for c in self.chats.values()
+            if c.meta.get("service") != "education"
+            and (all_users or users.owns_session(c.meta.get("owner", "")))
+        ]
 
     async def start(self, name, cwd, argv, env, meta):
         reply = await self.call({"op": "spawn", "name": name, "argv": argv, "cwd": cwd, "env": env, "meta": meta})
@@ -592,7 +600,7 @@ class Hub:
         chat.ready = False
         self.chats[name] = chat
         await self.call({"op": "attach", "name": name, "after": 0})
-        asyncio.create_task(chat.load_models())
+        keep(asyncio.create_task(chat.load_models()))
         return chat
 
     def get(self, name):

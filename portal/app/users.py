@@ -98,6 +98,14 @@ class UsersStore:
             self._load()
             return DEFAULT_ID
 
+    def email_for(self, user: str) -> str | None:
+        with self._lock:
+            self._load()
+            for mail, value in self._table.items():
+                if value == user:
+                    return mail
+            return OWNER_EMAIL if user == DEFAULT_ID else None
+
 
 _store: UsersStore | None = None
 
@@ -109,6 +117,12 @@ def install(store: UsersStore) -> None:
 
 def primary_id() -> str:
     return _store.primary() if _store else DEFAULT_ID
+
+
+def email_for(user: str) -> str | None:
+    if _store:
+        return _store.email_for(user)
+    return OWNER_EMAIL if user == DEFAULT_ID else None
 
 
 def uid() -> str:
@@ -184,3 +198,12 @@ def session_owner(tag: str | None) -> str:
 
 def owns_session(tag: str | None) -> bool:
     return session_owner(tag) == uid()
+
+
+def directory() -> dict[str, str]:
+    """Account id -> short display name (the part of the sign-in address before the @), for pages that show who did what."""
+    if _store is None:
+        return {}
+    with _store._lock:
+        _store._load()
+        return {uid: email.split("@")[0] for email, uid in _store._table.items()}

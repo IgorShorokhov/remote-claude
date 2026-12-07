@@ -16,7 +16,7 @@
   var label = document.querySelector('#navigation-sessions .navigation-label');
   var actions = P.el('ul', { id: 'mode-actions', class: 'mode-actions', 'aria-label': 'Actions' });
   var icons = P.navIcons = {
-    code: ['Code Web', 'm8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16'],
+    code: ['Claude Code', 'm8 7-5 5 5 5m8-10 5 5-5 5m-3-13-2 16'],
     prompts: ['Prompts', 'M6 3h9l4 4v14H6V3m8 0v5h5M9 12h7m-7 4h7'],
     skills: ['Skills', 'M12 3l2.4 5.4L20 9.2l-4.2 3.9 1.1 5.9L12 16.1 7.1 19l1.1-5.9L4 9.2l5.6-.8L12 3'],
     console: ['Console', 'm5 6 6 6-6 6m8 0h6'],
@@ -34,10 +34,71 @@
     backup: ['API Agent', 'M9 3h6m-3 0v4M5 7h14a2 2 0 0 1 2 2v10H3V9a2 2 0 0 1 2-2m4 5h.01M15 12h.01M8 16h8'],
     rustvy: ['Rustvy · OpenCode', 'M12 2 4 6v6c0 5.2 3.4 8.6 8 10 4.6-1.4 8-4.8 8-10V6l-8-4m-2.5 6 5 5m0-5-5 5']
   };
+  // Where each section sits in the sidebar. The defaults below can be changed per browser in Settings > Sidebar (decision 250):
+  // a section is in the main list, under Other, or hidden. Code and Settings are always in the main list.
+  var MAIN = ['code', 'rustvy', 'backup', 'console', 'prompts', 'skills', 'settings'];
+  var LOCKED = ['code', 'settings'];
+  var KEY = 'portal-nav';
+  function readPrefs() {
+    try {
+      var v = JSON.parse(localStorage.getItem(KEY) || '{}');
+      return { main: Array.isArray(v.main) ? v.main : [], other: Array.isArray(v.other) ? v.other : [], hidden: Array.isArray(v.hidden) ? v.hidden : [] };
+    } catch (e) { return { main: [], other: [], hidden: [] }; }
+  }
+  function layout(id) {
+    if (LOCKED.indexOf(id) >= 0) return 'main';
+    var p = readPrefs();
+    if (p.hidden.indexOf(id) >= 0) return 'hidden';
+    if (p.other.indexOf(id) >= 0) return 'other';
+    if (p.main.indexOf(id) >= 0) return 'main';
+    return MAIN.indexOf(id) >= 0 ? 'main' : 'other';
+  }
+  P.navPrefs = {
+    locked: LOCKED,
+    layout: layout,
+    // The sections this account has in the sidebar, in sidebar order, whatever their current place.
+    sections: function () {
+      return Array.from(document.querySelectorAll('#tabs .tab')).sort(function (a, b) { return Number(a.dataset.order) - Number(b.dataset.order); })
+        .map(function (b) { return { id: b.dataset.id, title: (icons[b.dataset.id] || [b.textContent])[0] }; })
+        .filter(function (x) { return LOCKED.indexOf(x.id) < 0; });
+    },
+    set: function (id, place) {
+      var p = readPrefs();
+      ['main', 'other', 'hidden'].forEach(function (k) { p[k] = p[k].filter(function (x) { return x !== id; }); });
+      if (place === 'main' || place === 'other' || place === 'hidden') p[place].push(id);
+      try { localStorage.setItem(KEY, JSON.stringify(p)); } catch (e) {}
+      decorate();
+      window.dispatchEvent(new Event('portal-nav-change'));
+    },
+    reset: function () {
+      try { localStorage.removeItem(KEY); } catch (e) {}
+      decorate();
+      window.dispatchEvent(new Event('portal-nav-change'));
+    }
+  };
+  function place() {
+    var tabs = document.getElementById('tabs');
+    var other = document.getElementById('navigation-other');
+    var buttons = Array.from(tabs.querySelectorAll('.tab'));
+    buttons.forEach(function (b, i) { if (b.dataset.order === undefined) b.dataset.order = String(i); });
+    buttons.sort(function (a, b) { return Number(a.dataset.order) - Number(b.dataset.order); });
+    var mainList = [], otherList = [];
+    buttons.forEach(function (button) {
+      var where = layout(button.dataset.id);
+      button.hidden = where === 'hidden';
+      (where === 'other' ? otherList : mainList).push(button);
+    });
+    // Moves only what is out of place, so a button that was just clicked keeps its focus.
+    var wantMain = mainList.concat([other]);
+    var haveMain = Array.from(tabs.children);
+    if (wantMain.length !== haveMain.length || wantMain.some(function (n, i) { return n !== haveMain[i]; })) wantMain.forEach(function (n) { tabs.appendChild(n); });
+    var wantOther = otherList;
+    var haveOther = Array.from(other.querySelectorAll(':scope > .tab'));
+    if (wantOther.length !== haveOther.length || wantOther.some(function (n, i) { return n !== haveOther[i]; })) wantOther.forEach(function (n) { other.appendChild(n); });
+    other.hidden = !otherList.some(function (x) { return !x.hidden; });
+  }
   function decorate() {
     var tabs = document.getElementById('tabs');
-    // Always in view; the rest sits under Other. Computers, instructions, memory and the owner's server pages live in Settings (19 Nov 2026).
-    var MAIN = ['code', 'rustvy', 'backup', 'console', 'prompts', 'skills', 'settings'];
     var other = document.getElementById('navigation-other');
     if (!other) {
       tabs.removeAttribute('role');
@@ -46,8 +107,8 @@
       other.appendChild(P.el('summary', { text: 'Other' }));
       tabs.appendChild(other);
     }
+    place();
     document.querySelectorAll('#tabs .tab').forEach(function (button) {
-      if (MAIN.indexOf(button.dataset.id) < 0) other.appendChild(button);
       button.removeAttribute('role');
       button.setAttribute('aria-current', button.dataset.id === current ? 'page' : 'false');
       if (button.dataset.id === current && other.contains(button)) other.open = true;

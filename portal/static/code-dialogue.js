@@ -15,8 +15,11 @@
   function toolMode(name) {
     var n = String(name || "").toLowerCase();
     if (/websearch|web_search|search_web/.test(n)) return "search";
+    if (/browser/.test(n)) return "browser";
+    if (/screen/.test(n)) return "screen";
+    if (/todo|plan/.test(n)) return "plan";
     if (/fetch|web|browse|url/.test(n)) return "web";
-    if (/bash|shell|command|exec|terminal/.test(n)) return "run";
+    if (/bash|shell|command|exec|terminal|_run$/.test(n)) return "run";
     if (/search|grep|glob|find/.test(n)) return "search";
     if (/edit|write|notebook|patch/.test(n)) return "edit";
     if (/read|ls|view|list/.test(n)) return "read";
@@ -24,7 +27,19 @@
     return "tool";
   }
   var TOOL_WORDS = { search: "Ищу", web: "Читаю страницу", run: "Выполняю команду", edit: "Правлю файл", read: "Читаю файл",
-    task: "Передаю задачу агенту", tool: "Работаю с инструментом" };
+    browser: "Работаю в браузере", screen: "Работаю с экраном", plan: "Обновляю список", task: "Передаю задачу агенту", tool: "Работаю с инструментом" };
+  // Russian nouns for the words of a group: [one, few (2–4), many (0, 5–20)]. plural() picks the form for a count.
+  var NOUNS = { search: ["поиск", "поиска", "поисков"], web: ["страница", "страницы", "страниц"], run: ["команда", "команды", "команд"],
+    edit: ["правка", "правки", "правок"], read: ["файл", "файла", "файлов"], browser: ["шаг", "шага", "шагов"], screen: ["шаг", "шага", "шагов"],
+    plan: ["пункт", "пункта", "пунктов"], task: ["задача", "задачи", "задач"], tool: ["инструмент", "инструмента", "инструментов"],
+    think: ["рассуждение", "рассуждения", "рассуждений"], error: ["ошибка", "ошибки", "ошибок"], action: ["действие", "действия", "действий"] };
+  function plural(n, forms) {
+    var a = Math.abs(n) % 100, b = a % 10;
+    if (a > 10 && a < 20) return forms[2];
+    if (b === 1) return forms[0];
+    if (b > 1 && b < 5) return forms[1];
+    return forms[2];
+  }
   function toolLabel(name, detail) {
     var words = TOOL_WORDS[toolMode(name)];
     return detail ? words + " · " + detail : words + "…";
@@ -37,7 +52,7 @@
     if (!data || typeof data !== "object") return "";
     var pick = "";
     if (mode === "run") pick = String(data.command || data.cmd || "").trim().split(/[\s;&|]+/)[0].split("/").pop();
-    else if (mode === "web") { try { pick = new URL(String(data.url || data.uri || "")).hostname; } catch (e) { pick = ""; } }
+    else if (mode === "web" || mode === "browser") { try { pick = new URL(String(data.url || data.uri || "")).hostname; } catch (e) { pick = ""; } }
     else if (mode === "search") pick = String(data.query || data.q || data.pattern || "");
     else if (mode === "read" || mode === "edit") pick = String(data.file_path || data.path || data.filePath || "").split("/").filter(Boolean).pop() || "";
     pick = pick.replace(/\s+/g, " ").trim();
@@ -64,6 +79,8 @@
     var cursor = null, state = "unknown", tools = new Map(), seen = new Set(), lastTool = "", lastDetail = "";
     // History opens at its newest page; `head` is the byte offset where the shown part starts (0 once everything is loaded).
     var head = null, olderBusy = false, olderTimer = null, sink = null, pendingResults = new Map();
+    // The open group of steps (tool calls and reasoning) that the next step joins; see addStep().
+    var run = null;
     var pollCall = null, pollStarted = 0, pollSlow = 0, loadTimer = null;
     // A poll asks for a few items before the known end as well: reasoning text is written into an item that was already
     // counted, so a strict "after N" never brings those words. Re-sent items are applied idempotently.
@@ -240,45 +257,82 @@
     if (actions && actions.attachments === false) clip.hidden = true;
     if (actions && actions.usage === false) usageBtn.hidden = true;
     var usagePanel = el("div", { class: "dialogue-usage", role: "dialog", "aria-label": "Usage limits", hidden: "hidden" });
+    var usageRows = {}, usageFoot = null, usageSeq = 0, usageTop = null;
     function usageTime(sec) { return sec ? new Date(sec * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "never"; }
-    function usageRender(d) {
+    function usageAge(d) {
+      var age = typeof d.age === "number" ? d.age : Math.max(0, Math.round(Date.now() / 1000 - d.checked_at));
+      return age < 5 ? "just now" : age < 90 ? age + " s ago" : age < 5400 ? Math.round(age / 60) + " min ago" : usageTime(d.checked_at);
+    }
+    function usageTopBar() {
+      if (usageTop) return usageTop;
+      var more = el("button", { class: "usage-more", type: "button", title: "Spending by account and model", "aria-label": "Open usage analytics" }, [
+        el("span", { text: "Analytics" }), el("i", { "aria-hidden": "true", text: "›" })]);
+      more.addEventListener("click", function () {
+        usagePanel.hidden = true; usageBtn.setAttribute("aria-expanded", "false"); usageSeq++;
+        P.settingsPage = "usage"; P.show("settings");
+      });
+      usageTop = el("div", { class: "usage-top" }, [el("b", { text: "Limits" }), more]);
+      return usageTop;
+    }
+    function usageNote(text, retry) {
+      usageRows = {}; usageFoot = null;
       usagePanel.textContent = "";
+      usagePanel.appendChild(usageTopBar());
+      usagePanel.appendChild(el("div", { class: retry ? "usage-off" : "usage-time usage-wait", text: text }));
+      if (retry) {
+        var again = el("button", { class: "btn usage-check", type: "button", text: "Try again" });
+        again.addEventListener("click", function () { usageLoad(true); });
+        usagePanel.appendChild(again);
+      }
+    }
+    function usageRender(d) {
       if (!d || !d.ok) {
-        usagePanel.appendChild(el("div", { class: "usage-off", text: "Limits unavailable" }));
-        usagePanel.appendChild(el("div", { class: "usage-time", text: "Checked " + usageTime(d && d.checked_at) + " · last success " + usageTime(d && d.last_ok_at) }));
+        usageNote(d && d.refreshing ? "Reading the limits…" : "Limits unavailable", !(d && d.refreshing));
         return;
       }
-      d.rows.forEach(function (row) {
-        var fill = el("span", { class: "usage-fill" });
-        fill.style.width = row.used + "%";
-        if (row.used >= 80) fill.classList.add("hot");
-        usagePanel.appendChild(el("div", { class: "usage-row" }, [
-          el("div", { class: "usage-head" }, [el("b", { text: row.label }), el("span", { text: row.used + "% used · " + row.left + "% left" })]),
-          el("div", { class: "usage-bar" }, [fill]),
-          row.resets_at ? el("div", { class: "usage-reset", text: "Resets " + usageReset(row.resets_at) }) : row.resets ? el("div", { class: "usage-reset", text: "Resets " + row.resets }) : null
-        ]));
-      });
-      var fast = d.source === "claude_statusline" || d.source === "claude_agent";
-      usagePanel.appendChild(el("div", { class: "usage-time", text: (fast ? "Updated " : "Checked ") + usageTime(d.checked_at) + (d.source === "claude_agent" ? " from the running chat" : fast ? " from your chats" : " via Claude CLI") }));
-      if (d.source === "claude_statusline") {
-        var slow = el("button", { class: "btn usage-check", type: "button", text: "Check with Claude CLI" });
-        slow.addEventListener("click", function () { usageLoad(true); });
-        usagePanel.appendChild(slow);
+      if (!usageFoot) {
+        usageRows = {};
+        usagePanel.textContent = "";
+        usagePanel.appendChild(usageTopBar());
+        d.rows.forEach(function (row) {
+          var fill = el("span", { class: "usage-fill" }), head = el("span", {}), reset = el("div", { class: "usage-reset" });
+          usageRows[row.label] = { fill: fill, head: head, reset: reset };
+          usagePanel.appendChild(el("div", { class: "usage-row" }, [
+            el("div", { class: "usage-head" }, [el("b", { text: row.label }), head]),
+            el("div", { class: "usage-bar" }, [fill]), reset
+          ]));
+        });
+        usageFoot = el("div", { class: "usage-time" });
+        usagePanel.appendChild(usageFoot);
       }
+      d.rows.forEach(function (row) {
+        var r = usageRows[row.label];
+        if (!r) return;
+        r.head.textContent = row.used + "% used · " + row.left + "% left";
+        r.fill.classList.toggle("hot", row.used >= 80);
+        r.reset.textContent = row.resets_at ? "Resets " + usageReset(row.resets_at) : row.resets ? "Resets " + row.resets : row.expired ? "Window restarted" : "";
+        // The old width is kept in the DOM, so the bar slides to the new figure instead of jumping.
+        requestAnimationFrame(function () { r.fill.style.width = row.used + "%"; });
+      });
+      usageFoot.textContent = "Updated " + usageAge(d) + (d.refreshing ? " · refreshing…" : "");
+      usageFoot.classList.toggle("usage-wait", !!d.refreshing);
     }
     function usageReset(sec) {
       var date = new Date(sec * 1000), day = date.toDateString() === new Date().toDateString();
       return day ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : date.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
     }
-    function usageLoad(slow) {
-      usagePanel.textContent = "";
-      usagePanel.appendChild(el("div", { class: "usage-time", text: slow ? "Checking with Claude CLI…" : "Checking…" }));
-      usageBtn.disabled = true;
-      usagePlace();
-      P.api("GET", "/api/usage" + (slow ? "?refresh=true" : "")).then(usageRender, function () { usageRender(null); }).then(function () { usageBtn.disabled = false; usagePlace(); });
+    // The server answers from its newest reading at once and refreshes behind it; while it says "refreshing" this asks again.
+    function usageLoad(force, seq, tries) {
+      if (seq === undefined) { seq = ++usageSeq; tries = 0; if (!usageFoot) usageNote("Reading the limits…"); usagePlace(); }
+      P.api("GET", "/api/usage" + (force && !tries ? "?refresh=true" : "")).then(function (d) {
+        if (seq !== usageSeq || usagePanel.hidden) return;
+        usageRender(d);
+        usagePlace();
+        if (d && d.refreshing && tries < 12) setTimeout(function () { if (seq === usageSeq && !usagePanel.hidden) usageLoad(false, seq, tries + 1); }, 1200);
+      }, function () { if (seq === usageSeq) { usageRender(null); usagePlace(); } });
     }
     usageBtn.addEventListener("click", function () {
-      if (!usagePanel.hidden) { usagePanel.hidden = true; usageBtn.setAttribute("aria-expanded", "false"); return; }
+      if (!usagePanel.hidden) { usagePanel.hidden = true; usageBtn.setAttribute("aria-expanded", "false"); usageSeq++; return; }
       usagePanel.hidden = false;
       usageBtn.setAttribute("aria-expanded", "true");
       usageLoad(false);
@@ -315,7 +369,10 @@
     resume.hidden = !!actions && actions.resumeMessage === false;
     var resumeLine = el("div", { class: "dialogue-resume-line" }, [resume]);
     resumeLine.hidden = true;
-    var actionsRow = [usageBtn, clip, resume, mic, stop, send];
+    var failedNode = null;
+    var sendFail = el("button", { class: "btn dialogue-send-failed", type: "button", title: "The last message was not delivered. The text is kept in the bubble.", hidden: "hidden" }, [el("span", { class: "dialogue-send-failed-dot", "aria-hidden": "true" }), el("span", { text: "Not sent · Retry" })]);
+    sendFail.addEventListener("click", function () { var n = failedNode; if (!n) return; failedNode = null; sendFail.hidden = true; deliver(n); });
+    var actionsRow = [usageBtn, sendFail, clip, resume, mic, stop, send];
     // A dialogue without the Usage button (API Agent) must not take away the panel of the one that has it.
     if (!(actions && actions.usage === false)) {
       Array.prototype.forEach.call(document.querySelectorAll("body > .dialogue-usage"), function (n) { n.remove(); });
@@ -347,9 +404,9 @@
     function sendState() {
       var failed = null, waiting = null;
       outbox.forEach(function (n) { if (n.classList.contains("message-failed")) failed = n; else if (n.classList.contains("message-pending")) waiting = n; });
-      if (failed) P.status.set(statusKey + ":send", "error", "Not sent", { tab: sectionOf(), detail: "The message was not delivered. The text is kept in the bubble.",
-        actions: [{ label: "Retry", className: "message-retry", run: function () { deliver(failed); } }] });
-      else if (waiting) P.status.set(statusKey + ":send", "info", "Checking delivery…", { tab: sectionOf(), busy: true });
+      failedNode = failed;
+      sendFail.hidden = !failed;
+      if (waiting && !failed) P.status.set(statusKey + ":send", "info", "Checking delivery…", { tab: sectionOf(), busy: true });
       else P.status.clear(statusKey + ":send");
     }
     var ask = el("div", { class: "dialogue-ask", role: "group", "aria-label": "Claude is asking", hidden: "hidden" });
@@ -406,6 +463,13 @@
       }
       show = show && liveParts.size === 0;
       thinking.dataset.mode = mode;
+      // The open group of steps at the end of the feed is the indicator of a working turn: one line, one motion, no second line below it.
+      var group = run && run.isConnected && !run.hidden && thinking.previousElementSibling === run ? run : null;
+      if (group) {
+        syncRun(group);
+        if (show && mode === "wait") { group.querySelector(".activity-run > summary").dataset.mode = "wait"; group.querySelector(".activity-run-title").textContent = activity.textContent; }
+        if (show && mode !== "start") show = false;
+      }
       // A reasoning card at the end of a working turn is the indicator itself: its balls move, the line below stays away.
       var last = thinking.previousElementSibling, live = show && mode === "think" && !!last && last.classList.contains("dialogue-thought") && !last.hidden;
       Array.prototype.forEach.call(feed.querySelectorAll(".dialogue-thought.thought-live"), function (n) { if (n !== last || !live) n.classList.remove("thought-live"); });
@@ -591,15 +655,25 @@
       ev.preventDefault(); composer.classList.remove("dragging"); addFiles(ev.dataTransfer.files);
     });
     function withFiles(text) {
-      if (!files.length) return text;
-      var lines = files.map(function (f) { return f.path; });
-      var complete = files.some(function (f) { return f.text !== undefined; }) ? "\nRead text attachments completely, continuing in chunks to EOF." : "";
+      var done = files.filter(function (f) { return f.path; });
+      if (!done.length) return text;
+      var lines = done.map(function (f) { return f.path; });
+      var complete = done.some(function (f) { return f.text !== undefined; }) ? "\nRead text attachments completely, continuing in chunks to EOF." : "";
       return "Attached files (read them first): " + lines.join(", ") + complete + (text ? "\n\n" + text : "");
     }
     function clearFiles() {
       files.forEach(function (f) { if (f.xhr) f.xhr.abort(); });
       files = []; rawDraft = null; drawFiles(); warn("");
       host.querySelectorAll(".dialogue-text-preview,.file-viewer").forEach(function (dialog) { dialog.remove(); });
+    }
+    // After a send the uploaded files leave the composer with the message; a file whose upload failed was never sent, so it stays
+    // here with its Retry and × until the owner retries or removes it.
+    function clearSent() {
+      var left = files.filter(function (f) { return f.failed; });
+      clearFiles();
+      files = left; drawFiles();
+      if (left.length) warn("A file did not upload, so it was not sent. Retry it or remove it.");
+      persist();
     }
     // One follower chases the bottom with an exponential ease, so repeated calls retarget instead of restarting or snapping.
     function stopGlide() { if (glideFrame !== null) cancelAnimationFrame(glideFrame); glideFrame = null; glideExpect = null; }
@@ -682,13 +756,77 @@
       feed.scrollTop = before + dy;
       if (feed.scrollTop !== before) ev.preventDefault();
     }, { passive: false });
+    // The work of one answer (reasoning and tool calls) sits in one group that is closed by default, as on claude.ai: the
+    // group stays open for the next step until a message, a marker or the end of the turn closes it. Its words count the steps.
+    function isStep(node) { return node.classList.contains("tool-card") || node.classList.contains("dialogue-thought"); }
+    function runOf(node) { return node && node.closest ? node.closest(".activity-run") : null; }
     function append(node) {
       greeting.hidden = true;
+      if (isStep(node)) { addStep(node); return; }
+      closeRun();
       if (sink) { sink.appendChild(node); total += 1; return; }
       if (!bulk) { node.classList.add("motion-in"); fresh = true; }
       feed.appendChild(node);
       keep();
       total += 1;
+    }
+    function addStep(node) {
+      var parent = sink || feed;
+      if (!run || run.parentNode !== parent) {
+        closeRun();
+        run = el("details", { class: "activity-run" }, [
+          el("summary", {}, [balls(), el("span", { class: "activity-run-title" }), el("span", { class: "activity-run-meta" })]),
+          el("div", { class: "activity-run-body" })
+        ]);
+        if (!bulk && !sink) { run.classList.add("motion-in"); fresh = true; }
+        parent.appendChild(run);
+        if (parent === feed) keep();
+      }
+      if (!bulk && !sink) { node.classList.add("motion-in"); fresh = true; }
+      run.querySelector(".activity-run-body").appendChild(node);
+      total += 1;
+      syncRun(run);
+    }
+    function closeRun() {
+      if (!run) return;
+      var closed = run;
+      run = null;
+      syncRun(closed);
+    }
+    // While the turn runs, the line names the step that runs now ("Ищу · курс доллара") and reads "Думаю…" between steps.
+    // Once the answer has come it is the count ("Выполнено 3 действия"), with its parts after it ("2 файла · 1 команда").
+    function stepLabel(card) {
+      var kind = card.getAttribute("data-kind") || "tool", detail = card.getAttribute("data-detail") || "";
+      return TOOL_WORDS[kind] + (detail ? " · " + detail : "…");
+    }
+    function syncRun(box) {
+      if (!box) return;
+      var body = box.querySelector(".activity-run-body"), kids = Array.prototype.slice.call(body.children);
+      var cards = kids.filter(function (k) { return k.classList.contains("tool-card"); });
+      var thoughts = kids.filter(function (k) { return k.classList.contains("dialogue-thought") && !k.hidden; }).length;
+      var count = cards.length, errors = 0, current = null, parts = {}, order = [], meta = [], title;
+      cards.forEach(function (card) {
+        var kind = card.getAttribute("data-kind") || "tool", state = card.getAttribute("data-state");
+        if (!parts[kind]) { parts[kind] = 0; order.push(kind); }
+        parts[kind] += 1;
+        if (state === "error") errors += 1;
+        if (state === "running") current = card;
+      });
+      var live = box === run, summary = box.querySelector(".activity-run > summary");
+      if (live) title = current ? stepLabel(current) : "Думаю…";
+      else if (count) title = "Выполнено " + count + " " + plural(count, NOUNS.action);
+      else if (thoughts) title = thoughts === 1 ? "Рассуждение" : thoughts + " " + plural(thoughts, NOUNS.think);
+      else title = "";
+      if (count) {
+        order.forEach(function (kind) { meta.push(parts[kind] + " " + plural(parts[kind], NOUNS[kind] || NOUNS.tool)); });
+        if (errors) meta.push(errors + " " + plural(errors, NOUNS.error));
+      }
+      box.hidden = !title;
+      box.classList.toggle("is-live", live);
+      if (live) summary.dataset.mode = current ? current.getAttribute("data-kind") || "tool" : "think";
+      else delete summary.dataset.mode;
+      box.querySelector(".activity-run-title").textContent = title;
+      box.querySelector(".activity-run-meta").textContent = meta.join(" · ");
     }
     // mode: nothing for a saved reply, "live" while it is being written, "static" for a file preview (no form can be answered there).
     function render(body, text, mode) {
@@ -855,6 +993,7 @@
       if (cliFrame !== null) cancelAnimationFrame(cliFrame);
       cliFrame = null; queuedCli = null; expectedClient = null;
       liveTurn = null; liveAliases.clear(); liveParts.clear(); liveKnown = []; liveClosed = false;
+      closeRun();
     }
     function beginLive(id, aliases) {
       if (liveAliases.has(id)) { (aliases || []).forEach(function (alias) { if (alias) liveAliases.add(alias); }); return; }
@@ -864,7 +1003,8 @@
     }
     function beforeLive(node) {
       var first = Array.from(liveParts.values()).find(function (part) { return part.isConnected && part !== node; });
-      if (first && node.isConnected) feed.insertBefore(node, first);
+      var holder = runOf(node) || node;
+      if (first && holder.isConnected) feed.insertBefore(holder, first);
       return node;
     }
     // When the message that a reply answers went out, in clock time. The transcript carries the message's own timestamp, so the
@@ -1169,7 +1309,10 @@
       var savedFiles = files.map(function (f) { return { name: f.name, file: f.file, dir: f.dir, text: f.text, path: f.path, pct: f.pct }; });
       try {
         var payload = JSON.stringify({ draft: draftText(), attachments: savedFiles, deferred: deferred || null, outbox: outbox.map(function (n) { return { text: n._raw, id: n._clientId, files: n._files, sources: n._sources, attempted: !!n._attempted }; }) });
-        storageKeys().forEach(function (key) { try { sessionStorage.setItem(key, payload); } catch (e) {} });
+        // One failed key is fine (the chat has several), but when none of them could be written the text is not saved at all.
+        var wrote = false;
+        storageKeys().forEach(function (key) { try { sessionStorage.setItem(key, payload); wrote = true; } catch (e) {} });
+        if (!wrote) throw new Error("storage");
         return true;
       } catch (e) { warn("Could not save the text in this browser. Sending is paused; copy your text."); return false; }
     }
@@ -1199,6 +1342,7 @@
           // The bubble has to be on screen too: it used to be created and tracked but never added to the feed, so after a
           // reload the message the person typed simply was not there, while the chat kept a "Checking delivery…" note
           // about a bubble nobody could see.
+          closeRun();
           if (feed.contains(thinking)) feed.insertBefore(n, thinking);
           else feed.appendChild(n);
           // A message saved as "attempted" was in flight when the page went away. This page cannot know whether it landed,
@@ -1282,7 +1426,7 @@
           }
           node.querySelector("time").replaceWith(stamp(it.ts));
           persist();
-          if (node.isConnected) { feed.insertBefore(node, thinking); beforeLive(node); }
+          if (node.isConnected) { closeRun(); feed.insertBefore(node, thinking); beforeLive(node); }
           return node.isConnected ? node : false;
         }
       }
@@ -1290,11 +1434,11 @@
     }
     function tool(it) {
       var args = typeof it.args === "string" ? it.args : JSON.stringify(it.args || {}, null, 2);
-      var result = el("pre", { text: "…" });
-      var badge = el("span", { class: "tool-status", text: "running" });
-      var node = el("details", { class: "tool-card" }, [
-        el("summary", {}, [el("strong", { text: it.name }), el("span", { class: "tool-args", text: args.split("\n")[0].slice(0, touch ? 60 : 160) }), badge]),
-        el("div", { class: "tool-details" }, [el("pre", { text: args }), result])
+      var kind = toolMode(it.name), result = el("pre", { text: "…" });
+      var badge = el("span", { class: "tool-status", text: "выполняется" });
+      var node = el("details", { class: "tool-card", "data-kind": kind, "data-state": "running", "data-detail": toolDetail(it.name, it.args) }, [
+        el("summary", {}, [el("strong", { class: "tool-name", text: TOOL_WORDS[kind] }), el("span", { class: "tool-args", text: toolDetail(it.name, it.args) }), badge]),
+        el("div", { class: "tool-details" }, [el("code", { class: "tool-raw", text: String(it.name || "") }), el("pre", { text: args }), result])
       ]);
       append(node);
       tools.set(it.id, { result: result, badge: badge, node: node });
@@ -1330,6 +1474,7 @@
         node.querySelector(".thought-preview").textContent = text.split("\n")[0].slice(0, touch ? 60 : 160);
         body.textContent = text;
         node.hidden = !text;
+        syncRun(runOf(node));
         restoreScroll(pin);
       }
       return node;
@@ -1339,8 +1484,10 @@
       if (!t) { if (head) pendingResults.set(it.tool_id, it); return; }
       if (it.pending && t.result.textContent && t.result.textContent !== "…") return;
       t.result.textContent = it.text || "(empty)";
-      t.badge.textContent = it.error ? "error" : "done";
+      t.badge.textContent = it.error ? "ошибка" : "готово";
       t.node.classList.toggle("tool-error", !!it.error);
+      t.node.setAttribute("data-state", it.error ? "error" : "done");
+      syncRun(runOf(t.node));
     }
     // The reason the provider gave, when the transcript carried one: "OAuth session expired" tells the reader what to do,
     // "Check Console" does not. Nothing else changes for a turn that failed without a reason.
@@ -1621,6 +1768,7 @@
         markRequest(beforeLive(claim(it) || message("user", it.text, it.ts)), it);
       }
       else if (it.kind === "assistant") {
+        closeRun();
         wrote = true; lastTool = ""; lastDetail = "";
         var answer = authoritative(it);
         answers.set(key, answer);
@@ -1631,7 +1779,7 @@
       else if (it.kind === "thinking") beforeLive(thought(it));
       else if (it.kind === "tool") { tool(it); var currentTool = tools.get(it.id); if (currentTool) beforeLive(currentTool.node); wait(false); }
       else if (it.kind === "tool_result") toolResult(it);
-      else if (it.kind === "turn_end") { liveClosed = true; wait(false); }
+      else if (it.kind === "turn_end") { liveClosed = true; closeRun(); wait(false); }
       else if (it.kind === "turn_unanswered" || it.kind === "turn_error") {
         liveClosed = true; sentAt = 0; wait(false);
         liveParts.forEach(function (node) { node.classList.add("cli-incomplete"); });
@@ -1645,7 +1793,7 @@
         append(compactMarker());
       }
     }
-    function compactMarker() { return el("div", { class: "dialogue-stop-marker dialogue-compact", role: "status", text: "This chat was compacted. Earlier messages are hidden; Claude keeps a summary." }); }
+    function compactMarker() { return el("div", { class: "dialogue-stop-marker dialogue-compact", role: "status", text: "This chat was compacted. Earlier messages are hidden; " + brand + " keeps a summary." }); }
     // Earlier pages are plain history: rendered off-screen, inserted above, with the reader's view held in place.
     var olderHint = el("div", { class: "dialogue-older", role: "status", text: "Loading earlier messages…" });
     function firstEntry() {
@@ -1702,9 +1850,9 @@
       var ref = firstEntry(), anchor = ref;
       while (anchor && !anchor.getClientRects().length) anchor = anchor.nextSibling;
       var top = anchor ? anchor.getBoundingClientRect().top : 0, frag = document.createDocumentFragment();
-      var wasBulk = bulk, wasTool = lastTool, got;
-      sink = frag; bulk = true;
-      try { got = applyOlder(items); } finally { sink = null; bulk = wasBulk; lastTool = wasTool; }
+      var wasBulk = bulk, wasTool = lastTool, wasRun = run, got;
+      sink = frag; bulk = true; run = null;
+      try { got = applyOlder(items); } finally { closeRun(); sink = null; bulk = wasBulk; lastTool = wasTool; run = wasRun; }
       head = start;
       feed.insertBefore(frag, ref);
       if (!head) { olderHint.remove(); pendingResults.clear(); }
@@ -1845,6 +1993,7 @@
       if (send.disabled) { warn("Sending is not available right now, so nothing was queued."); return false; }
       if (deferred) { warn("A message is already queued. Cancel it first."); return false; }
       if (pending()) { warn("An attachment is still uploading; queue the message once it has landed."); return false; }
+      if (files.some(function (f) { return f.failed; })) { warn("A file did not upload. Retry it or remove it before queuing."); return false; }
       if (P.CodeDialogue.packText(typed).fold) { warn("This text is too long to queue. Send it now, or queue it after it becomes an attachment."); return false; }
       // The wire text is fixed at queue time, attachments included, and the chips leave the composer with it: leaving them
       // behind would send them twice, once with the queued message and again with whatever is typed next.
@@ -1898,8 +2047,8 @@
         if (foldText(original, true)) { input.value = ""; persist(); fit(); }
         return;
       }
-      var typed = draftText().replace(/^(?:[ \t]*\r?\n)+/, ""), text = withFiles(typed), sent = files;
-      if (!typed && !files.length) return;
+      var typed = draftText().replace(/^(?:[ \t]*\r?\n)+/, ""), text = withFiles(typed), sent = files.filter(function (f) { return f.path; });
+      if (!typed && !sent.length) { if (files.some(function (f) { return f.failed; })) warn("A file did not upload, so it was not sent. Retry it or remove it."); return; }
       var candidate = { _raw: text };
       var error = actions.validate && actions.validate(wire(candidate));
       if (error) {
@@ -1911,7 +2060,7 @@
       warn("");
       if (previewId) {
         var id = previewId;
-        input.value = ""; fit(); clearFiles();
+        input.value = ""; fit(); clearSent();
         var resumed = message("user", text);
         resumed._clientId = candidate._clientId;
         resumed._sources = sent;
@@ -1941,7 +2090,7 @@
       node._sources = sent;
       outbox.push(node);
       input.value = "";
-      clearFiles();
+      clearSent();
       fit();
       following = true; follow();
       deliver(node);

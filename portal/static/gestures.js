@@ -85,6 +85,9 @@
       ev.stopImmediatePropagation();
     }, true);
 
+    // A press on either half starts afresh, also on the model half that is no longer a grip (it never cleared the flag itself).
+    toggle.addEventListener("pointerdown", function () { suppress = false; }, true);
+
     function bind(span, which) {
       var drag = null, wheelAcc = 0, wheelAt = 0;
       // Suppressing the click is owed only by a drag that moved the selection: a short drag on a half whose list is

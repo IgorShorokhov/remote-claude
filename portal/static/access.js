@@ -202,7 +202,7 @@
     var field = el('input', { type: 'email', class: 'acc-new-email', placeholder: 'name@example.com', autocomplete: 'off', maxlength: '254', 'aria-label': 'Email' });
     var picks = {};
     var presets = [['all', 'Everything a member can have', function () { return true; }],
-      ['code', 'Code Web only', function (id) { return id === 'code'; }],
+      ['code', 'Claude Code only', function (id) { return id === 'code'; }],
       ['custom', 'Choose sections', null]];
     var choice = 'all';
     var boxes = el('div', { class: 'acc-new-sections' }, data.sections.map(function (s) {

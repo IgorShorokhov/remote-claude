@@ -32,6 +32,8 @@ if [ -n "${KIT_PORTAL_HOST:-}" ]; then
   # Servers installed from the kit (kit/) name their address in kit.conf instead of Tailscale.
   [[ "$KIT_PORTAL_HOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo "KIT_PORTAL_HOST: неверное имя" >&2; exit 1; }
   HOST=$KIT_PORTAL_HOST
+elif [ -f /etc/agent-system/portal.env ] && grep -q '^PORTAL_HOST=.\+' /etc/agent-system/portal.env; then
+  HOST=$(grep -m1 '^PORTAL_HOST=' /etc/agent-system/portal.env | cut -d= -f2- | tr -d '[:space:]')
 else
 HOST=$(tailscale status --json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
 case "$HOST" in
@@ -174,6 +176,9 @@ chmod 600 "$tmp"
 mv "$tmp" "$ENVF"
 systemctl enable oauth2-proxy >/dev/null 2>&1
 systemctl restart oauth2-proxy
+if systemctl list-unit-files oauth2-proxy-ts.service >/dev/null 2>&1 && systemctl is-enabled --quiet oauth2-proxy-ts 2>/dev/null; then
+  systemctl restart oauth2-proxy-ts
+fi
 sleep 3
 if systemctl is-active --quiet oauth2-proxy; then
   echo "сохранено, oauth2-proxy перезапущен"
@@ -197,6 +202,9 @@ chown root:root "$tmp"
 chmod 600 "$tmp"
 mv "$tmp" "$ENVF"
 systemctl restart oauth2-proxy
+if systemctl list-unit-files oauth2-proxy-ts.service >/dev/null 2>&1 && systemctl is-enabled --quiet oauth2-proxy-ts 2>/dev/null; then
+  systemctl restart oauth2-proxy-ts
+fi
 if systemctl is-active --quiet caddy; then
   systemctl restart caddy
 fi
@@ -228,4 +236,101 @@ else
   echo "секретов Google ещё нет: служба не запущена (так задумано). Дальше: шаг 4 (Google Cloud), шаг 5 (ssh -t vps sudo agent-oauth-secret)"
 fi
 echo "адрес возврата для Google: https://$HOST/oauth2/callback"
+
+TS_HOST=""
+if command -v tailscale >/dev/null 2>&1; then
+  TS_HOST=$(tailscale status --json 2>/dev/null | python3 -I -c 'import json,sys
+try:
+ d=json.load(sys.stdin)
+ print((d.get("Self") or {}).get("DNSName","").rstrip("."))
+except Exception:
+ pass' || true)
+  case "$TS_HOST" in
+    *.ts.net) [ "$TS_HOST" = "$HOST" ] && TS_HOST="" ;;
+    *) TS_HOST="" ;;
+  esac
+fi
+
+if [ -n "$TS_HOST" ]; then
+  ts_restart=0
+  put /etc/oauth2-proxy/oauth2-proxy-ts.cfg 644 root:root <<EOT
+provider = "google"
+scope = "openid email profile"
+prompt = "select_account"
+code_challenge_method = "S256"
+http_address = "127.0.0.1:4181"
+reverse_proxy = true
+trusted_proxy_ips = ["127.0.0.1/32", "::1/128"]
+real_client_ip_header = "X-Real-IP"
+redirect_url = "https://$TS_HOST/oauth2/callback"
+upstreams = ["static://202"]
+set_xauthrequest = true
+pass_user_headers = false
+pass_basic_auth = false
+pass_access_token = false
+authenticated_emails_file = "$ALLOWED"
+cookie_name = "__Host-oauth2-ts"
+cookie_secure = true
+cookie_httponly = true
+cookie_samesite = "lax"
+cookie_expire = "168h"
+cookie_refresh = "0s"
+session_cookie_minimal = true
+skip_provider_button = true
+cookie_csrf_per_request = true
+banner = "${KIT_BANNER:-Claude-станция (Tailscale)}"
+standard_logging = true
+auth_logging = true
+request_logging = false
+silence_ping_logging = true
+EOT
+  [ "$LASTPUT" = 1 ] && ts_restart=1
+
+  put /etc/systemd/system/oauth2-proxy-ts.service 644 root:root <<'EOT'
+[Unit]
+Description=oauth2-proxy (вход через Google для резервного адреса Tailscale)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=oauth2-proxy
+Group=oauth2-proxy
+EnvironmentFile=/etc/agent-system/secrets/oauth2-proxy.env
+ExecStart=/usr/local/bin/oauth2-proxy --config=/etc/oauth2-proxy/oauth2-proxy-ts.cfg
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
+EOT
+  [ "$LASTPUT" = 1 ] && { systemctl daemon-reload; ts_restart=1; }
+
+  if ! systemctl is-enabled --quiet oauth2-proxy-ts 2>/dev/null; then
+    systemctl enable oauth2-proxy-ts >/dev/null 2>&1
+    changed=1
+  fi
+  if secrets_ready; then
+    if ! systemctl is-active --quiet oauth2-proxy-ts || [ "$ts_restart" = 1 ]; then
+      systemctl restart oauth2-proxy-ts
+      sleep 2
+      systemctl is-active --quiet oauth2-proxy-ts || { echo "oauth2-proxy-ts не запустился" >&2; exit 1; }
+      changed=1
+    fi
+    ss -ltnpH | grep '"oauth2-proxy"' | awk '{print $4}' | grep -qx '127.0.0.1:4181' || { echo "oauth2-proxy-ts не слушает 127.0.0.1:4181" >&2; exit 1; }
+    echo "oauth2-proxy-ts работает на 127.0.0.1:4181"
+  fi
+  echo "резервный адрес возврата для Google: https://$TS_HOST/oauth2/callback"
+fi
+
 [ "$changed" = 1 ] && echo "готово" || echo "изменений нет"

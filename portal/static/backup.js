@@ -1,10 +1,12 @@
 (function () {
   var P = window.Portal, el = P.el;
   var ui = {}, current = null, epoch = 0, dialogue, pending = Object.create(null);
-  var chats = [], lastModel = null;
+  var chats = [], lastModel = null, ready = false;
   var search = { q: '', inside: false, seq: 0, timer: null, found: null };
 
-  function api(method, path, body) { return P.api(method, '/api/backup' + path, body); }
+  var engine = 'backup-opencode';
+  function api(method, path, body) { return P.api(method, '/api/' + engine + path, body); }
+  function isOpencode() { return engine === 'backup-opencode'; }
   function status(text) { if (ui.status) ui.status.textContent = text; }
 
   function markActive() {
@@ -28,16 +30,18 @@
     var savedModel = hasConsent ? chat.model : '';
     ui.model.value = savedModel;
     if (!ui.model.value) ui.model.value = '';
-    ui.effort.value = /^(low|medium|high)$/.test(chat.effort) ? chat.effort : 'default';
+    ui.effort.value = /^(low|medium|high|xhigh|max)$/.test(chat.effort) ? chat.effort : 'default';
     dialogue.select(chat.id, true, chat.id);
     dialogue.connection(!ui.model.disabled && !!ui.model.value && hasConsent);
     // An older chat without a saved model takes the one picked last, as a new chat does (the owner's own choice, not an automatic one).
     if (!hasConsent && lastModel && lastModel.model && !ui.model.disabled && Array.prototype.some.call(ui.model.options, function (o) { return o.value === lastModel.model; })) {
       ui.model.value = lastModel.model;
-      ui.effort.value = /^(low|medium|high)$/.test(lastModel.effort) ? lastModel.effort : 'default';
+      ui.effort.value = /^(low|medium|high|xhigh|max)$/.test(lastModel.effort) ? lastModel.effort : 'default';
       if (ui.saveModel) ui.saveModel();
     }
     ui.section.classList.remove('side-open');
+    if (ui.compactBtn) ui.compactBtn.disabled = !ready || !!chat.running;
+    if (ui.controlResult) ui.controlResult.textContent = '';
     showModel();
     markActive();
     watch(chat.id);
@@ -70,11 +74,14 @@
         // terminal text and only turns into Markdown, tables and visual blocks once it is saved — the whole answer long.
         if (live.running && live.text) dialogue.event({ type: 'terminal_preview', source: 'agent', sid: sid, turn_id: live.turn_id, stream_id: 's' + live.step, part_id: 0, text: live.text });
         ui.section.classList.toggle('agent-running', !!live.running);
+        if (ui.compactBtn) ui.compactBtn.disabled = !current || !ready || !!live.running;
         var row = chats.find(function (c) { return c.id === sid; });
         if (row && !!row.running !== !!live.running) { refresh(); }
         ui.modelStatus.textContent = live.usage && live.usage.context
           ? 'Context ' + kilo(live.usage.context) + ' tokens · this chat: ' + kilo(live.usage.input) + ' in, ' + kilo(live.usage.output) + ' out'
-          : ui.providerText || '';
+          : isOpencode() && live.usage && live.usage.tokens && live.usage.tokens.input
+            ? 'Context ' + kilo(live.usage.tokens.input) + ' tokens · output ' + kilo(live.usage.tokens.output || 0)
+            : ui.providerText || '';
         me.quiet = live.running ? 0 : me.quiet + 1;
         me.timer = setTimeout(tick, live.running ? 350 : document.hidden ? 15000 : me.quiet > 3 ? 4000 : 1000);
       }).catch(function () { if (watching === me) me.timer = setTimeout(tick, 3000); });
@@ -272,10 +279,10 @@
       ui.list = el('ul', {class: 'sess-list chat-list', 'aria-label': 'API Agent chats'});
       var add = el('button', {type: 'button', class: 'btn primary chat-new', text: 'New chat', disabled: 'disabled'});
       add.addEventListener('click', create);
-      ui.title = el('strong', {class: 'term-title', text: 'API Agent'});
+      ui.title = el('strong', {class: 'term-title', text: isOpencode() ? 'API Agent · OpenCode' : 'API Agent · Classic'});
       ui.status = el('span', {class: 'muted small backup-status', role: 'status'});
       ui.model = el('select', {class: 'active-model', 'aria-label': 'Model', disabled: 'disabled'}, [el('option', {value: '', text: 'Choose a model'})]);
-      ui.effort = el('select', {class: 'active-effort', 'aria-label': 'Effort'}, [['default', 'Effort: default'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High']].map(function (v) { return el('option', {value: v[0], text: v[1]}); }));
+      ui.effort = el('select', {class: 'active-effort', 'aria-label': 'Effort'}, [['default', 'Effort: default'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'X-high'], ['max', 'Max']].map(function (v) { return el('option', {value: v[0], text: v[1]}); }));
       ui.effort.value = 'default';
       ui.modelStatus = el('span', {class: 'model-status muted small'});
       ui.effortNote = el('span', {class: 'effort-note muted small', text: 'Effort is sent to models that think before answering; others ignore it.'});
@@ -297,6 +304,7 @@
         'aria-label': 'Provider base URL'
       });
       var providerReady = false;
+      ready = false;
       var keyLine = el('span', {class: 'muted small backup-config-keyline', text: 'Key: no key set'});
       var configSave = el('button', {
         type: 'button',
@@ -327,8 +335,8 @@
           configSave
         ]),
         el('div', {class: 'backup-config-section'}, [
-          el('strong', {class: 'small', text: 'Auto model for Code Web'}),
-          el('span', {class: 'muted small backup-config-note', text: 'New Code Web chats start as Auto. The first message of a chat (any account\'s) is sent to Google\'s Decision model, which picks the Claude model and effort once; the chat keeps them. Remove the key to turn Auto off.'}),
+          el('strong', {class: 'small', text: 'Auto model for Claude Code'}),
+          el('span', {class: 'muted small backup-config-note', text: 'New Claude Code chats start as Auto. The first message of a chat (any account\'s) is sent to Google\'s Decision model, which picks the Claude model and effort once; the chat keeps them. Remove the key to turn Auto off.'}),
           decisionLine,
           decisionKey,
           decisionSave,
@@ -362,7 +370,7 @@
         var base = configBase.value ? configBase.value.trim() : '';
         var body = {api_key: key, replace: providerReady};
         if (base) body.base_url = base;
-        api('POST', '/config', body).then(function () {
+        P.api('POST', '/api/backup/config', body).then(function () {
           configKey.value = '';
           configBase.value = '';
           configSave.disabled = false;
@@ -386,7 +394,7 @@
       });
 
       function loadDecisionState() {
-        return api('GET', '/decision-key').then(function (r) {
+        return P.api('GET', '/api/backup/decision-key').then(function (r) {
           var on = !!(r && r.configured);
           decisionLine.textContent = 'Decision key: ' + (on ? 'set' : 'not set');
           decisionRemove.disabled = !on;
@@ -401,7 +409,7 @@
         }
         decisionSave.disabled = true;
         status('Saving and testing the key…');
-        api('PUT', '/decision-key', {api_key: key}).then(function (r) {
+        P.api('PUT', '/api/backup/decision-key', {api_key: key}).then(function (r) {
           decisionKey.value = '';
           decisionSave.disabled = false;
           var msg;
@@ -430,7 +438,7 @@
       decisionRemove.addEventListener('click', function () {
         P.ask('Turn Auto off and remove the key?', {ok: 'Remove'}).then(function (yes) {
           if (!yes) return;
-          return api('DELETE', '/decision-key').then(function () {
+          return P.api('DELETE', '/api/backup/decision-key').then(function () {
             status('Decision key removed. Auto is off.');
             return loadDecisionState();
           }).catch(function (e) { status((e && e.message) ? e.message : 'Could not remove the key'); });
@@ -494,7 +502,34 @@
         modelEnabled: function () { return !ui.model.disabled && ui.model.options.length > 1; },
         effortEnabled: function () { return !ui.effort.disabled; }
       });
-      ui.modelPanel = el('div', {class: 'model-panel viewport-menu', role: 'group', 'aria-label': 'Model and effort', hidden: 'hidden'}, [ui.model, ui.effort, ui.effortNote, ui.modelStatus, settingsBtn]);
+      var switchEngine = null;
+      ui.engine = el('select', {class: 'chat-engine', 'aria-label': 'Engine'}, [
+        el('option', {value: 'backup-opencode', text: 'API Agent · OpenCode'}),
+        el('option', {value: 'backup', text: 'API Agent · Classic'})
+      ]);
+      ui.engine.value = engine;
+      ui.engine.addEventListener('change', function () {
+        if (ui.engine.value === engine) return;
+        if (switchEngine) switchEngine(ui.engine.value);
+        else ui.engine.value = engine;
+      });
+      ui.engineNote = el('span', {class: 'engine-note muted small', text: 'OpenCode: OpenCode V2, compaction and resumable runs. Classic: the portal agent loop. Histories stay separate.'});
+      ui.controlResult = el('span', {class: 'model-status muted small', role: 'status'});
+      ui.compactBtn = el('button', {type: 'button', class: 'btn', text: 'Compact chat', title: 'Summarise the conversation so API Agent pays more attention to new instructions', disabled: 'disabled'});
+      ui.compactBtn.addEventListener('click', function () {
+        if (!current || !ready || ui.compactBtn.disabled) return;
+        var sid = current.id;
+        P.ask('Compact this chat? API Agent summarises the conversation and the old messages are hidden, so new instructions get more attention. API Agent must be idle. Optionally say what the summary should keep:', {ok: 'Compact', value: '', max: 200}).then(function (answer) {
+          if (answer === false || answer === null || answer === undefined) return;
+          var instructions = typeof answer === 'string' ? answer : '';
+          ui.controlResult.textContent = 'Compacting…';
+          api('POST', '/chats/' + sid + '/compact', {confirm: sid, confirm_idle: true, instructions: instructions}).then(function () {
+            ui.controlResult.textContent = 'Compaction started. The chat will show a note when it is done.';
+            wakeWatch();
+          }).catch(function (e) { ui.controlResult.textContent = 'Not compacted: ' + (e && e.message ? e.message : 'failed'); });
+        });
+      });
+      ui.modelPanel = el('div', {class: 'model-panel viewport-menu', role: 'group', 'aria-label': 'Engine, model and effort', hidden: 'hidden'}, [ui.engine, ui.engineNote, ui.compactBtn, ui.model, ui.effort, ui.effortNote, ui.modelStatus, ui.controlResult, settingsBtn]);
       function placeMenu() {
         if (ui.modelPanel.hidden) return;
         var view = window.visualViewport, width = view ? view.width : innerWidth, height = view ? view.height : innerHeight;
@@ -527,25 +562,31 @@
       ]));
 
       function loadStatusAndModels() {
+        var wanted = engine;
         return api('GET', '/status').then(function (r) {
+          if (wanted !== engine) return null;
           var keyInfo = (r && r.key_status) || 'no key set';
           add.disabled = !r.ready;
-          providerReady = !!r.ready;
+          ready = !!(r && r.ready);
+          providerReady = keyInfo.indexOf('key set') === 0 || ready;
           keyLine.textContent = 'Key: ' + keyInfo;
           if (!r.ready) {
-            configBox.hidden = false;
-            loadDecisionState();
+            if (ui.compactBtn) ui.compactBtn.disabled = true;
+            var opencodeDown = isOpencode() && r && r.opencode === false && providerReady;
+            configBox.hidden = opencodeDown;
+            if (!opencodeDown) loadDecisionState();
             ui.model.disabled = true;
             while (ui.model.options && ui.model.options.length > 1) {
               ui.model.remove(1);
             }
             ui.model.value = '';
             dialogue.connection(false);
-            status('Connect the provider: enter the API key below');
+            status(opencodeDown ? 'OpenCode V2 is not running or is not ready' : 'Connect the provider: enter the API key below');
             return refresh();
           }
           configBox.hidden = true;
           return api('GET', '/models').then(function (catalog) {
+            if (wanted !== engine) return null;
             while (ui.model.options && ui.model.options.length > 1) {
               ui.model.remove(1);
             }
@@ -555,7 +596,7 @@
               if (!groups[name]) { groups[name] = el('optgroup', {label: name}); ui.model.appendChild(groups[name]); }
               groups[name].appendChild(el('option', {value: m.id, text: m.label || m.id}));
             });
-            ui.providerText = ui.modelStatus.textContent = 'Provider: ' + ((r && r.provider) || 'API') + ' · ' + models.length + ' models';
+            ui.providerText = ui.modelStatus.textContent = (isOpencode() ? 'OpenCode ' + (r.version || 'V2') + ' · ' : 'Provider: ') + ((r && r.provider) || 'API') + ' · ' + models.length + ' models';
             ui.model.disabled = !models.length;
             if (!models.length) {
               ui.model.value = '';
@@ -567,6 +608,7 @@
               } else {
                 ui.model.value = '';
               }
+              if (ui.compactBtn) ui.compactBtn.disabled = !current;
               var canSend = !ui.model.disabled && !!ui.model.value && !!(current && current.model_selected);
               dialogue.connection(canSend);
               status(ui.model.value ? '' : 'Choose a model to start');
@@ -574,6 +616,7 @@
             }
             return refresh();
           }).catch(function (e) {
+            if (wanted !== engine) return null;
             ui.model.disabled = true;
             ui.model.value = '';
             dialogue.connection(false);
@@ -582,6 +625,7 @@
             return refresh();
           });
         }).catch(function (e) {
+          if (wanted !== engine) return;
           add.disabled = true;
           ui.model.disabled = true;
           dialogue.connection(false);
@@ -594,44 +638,74 @@
       }).then(function () {
         return P.loadScript('/static/code-dialogue.js');
       }).then(function () {
-        dialogue = P.CodeDialogue(host, {
-          api: '/api/backup',
-          brand: 'API Agent',
-          attachments: true,
-          maxUpload: 250 * 1024 * 1024,
-          usage: false,
-          send: function (text) {
-            var hasConsent = current && ((current.model_selected === 1 || current.model_selected === true) || (current.model_selected === undefined && !!current.model && current.model !== 'backup'));
-            if (ui.model.disabled || !ui.model.value || !current || !hasConsent || current.model !== ui.model.value || pending[current.id]) return false;
-            var id = current.id, my = epoch, model = ui.model.value;
-            pending[id] = true;
-            api('POST', '/chats/' + id + '/messages', {text: text, model: ui.model.value, effort: ui.effort.value}).then(function () {
-              if (my === epoch) { current.model = model; status(''); wakeWatch(); }
-            }).catch(function (e) { if (my === epoch) status(e.message); }).then(function () { delete pending[id]; });
-            return true;
-          },
-          enter: function () { return false; },
-          liveLabel: 'live',
-          waiting: function () {
-            if (!current) return 'Create a chat to start';
-            if (ui.model.disabled) return 'Connect the provider: Provider settings in the model menu';
-            if (!ui.model.value) return 'Choose a model to send a message';
-            if (!(current.model_selected === 1 || current.model_selected === true)) return 'Saving the model choice…';
-            return null;
-          },
-          stop: function () {
-            if (!current) return false;
-            api('POST', '/chats/' + current.id + '/stop', {}).then(wakeWatch).catch(function (e) { status(e.message); });
-            return true;
-          },
-          forceClose: function () {
-            if (!current) return Promise.resolve(false);
-            return api('POST', '/chats/' + current.id + '/stop', {}).then(function (r) { wakeWatch(); return true; }).catch(function () { return false; });
-          },
-          cwd: function () { return current ? current.id : ''; },
-          uploadUrl: function (f) { return '/api/backup/chats/' + encodeURIComponent(f.dir) + '/uploads/raw?name=' + encodeURIComponent(f.file); },
-          resume: function () { return Promise.resolve(false); }
-        });
+        function makeDialogue() {
+          return P.CodeDialogue(host, {
+            api: function () { return '/api/' + engine + '/chats/'; },
+            brand: 'API Agent',
+            attachments: true,
+            markdownOnly: isOpencode(),
+            maxUpload: 250 * 1024 * 1024,
+            usage: false,
+            send: function (text) {
+              var hasConsent = current && ((current.model_selected === 1 || current.model_selected === true) || (current.model_selected === undefined && !!current.model && current.model !== 'backup'));
+              if (ui.model.disabled || !ui.model.value || !current || !hasConsent || current.model !== ui.model.value || pending[current.id]) return false;
+              var id = current.id, my = epoch, model = ui.model.value;
+              pending[id] = true;
+              api('POST', '/chats/' + id + '/messages', {text: text, model: ui.model.value, effort: ui.effort.value}).then(function () {
+                if (my === epoch) { current.model = model; status(''); wakeWatch(); }
+                if (isOpencode()) setTimeout(function () { if (my === epoch && dialogue.reloadHistory) dialogue.reloadHistory(); }, 150);
+              }).catch(function (e) { if (my === epoch) status(e.message); }).then(function () { delete pending[id]; });
+              return true;
+            },
+            enter: function () { return false; },
+            liveLabel: 'live',
+            waiting: function () {
+              if (!current) return 'Create a chat to start';
+              if (ui.model.disabled) return isOpencode() ? 'OpenCode or provider is not ready' : 'Connect the provider: Provider settings in the model menu';
+              if (!ui.model.value) return 'Choose a model to send a message';
+              if (!(current.model_selected === 1 || current.model_selected === true)) return 'Saving the model choice…';
+              return null;
+            },
+            stop: function () {
+              if (!current) return false;
+              api('POST', '/chats/' + current.id + '/stop', {}).then(wakeWatch).catch(function (e) { status(e.message); });
+              return true;
+            },
+            forceClose: function () {
+              if (!current) return Promise.resolve(false);
+              return api('POST', '/chats/' + current.id + '/stop', {}).then(function (r) { wakeWatch(); return true; }).catch(function () { return false; });
+            },
+            cwd: function () { return current ? current.id : ''; },
+            uploadUrl: function (f) { return '/api/' + engine + '/chats/' + encodeURIComponent(f.dir) + '/uploads/raw?name=' + encodeURIComponent(f.file); },
+            resume: function () { return Promise.resolve(false); }
+          });
+        }
+        switchEngine = function (next) {
+          if (watching) { clearTimeout(watching.timer); watching = null; }
+          epoch++;
+          current = null;
+          chats = [];
+          engine = next;
+          add.disabled = true;
+          ui.title.textContent = isOpencode() ? 'API Agent · OpenCode' : 'API Agent · Classic';
+          ui.model.disabled = true;
+          while (ui.model.options && ui.model.options.length > 1) ui.model.remove(1);
+          ui.model.value = '';
+          ready = false;
+          ui.modelStatus.textContent = '';
+          if (ui.controlResult) ui.controlResult.textContent = '';
+          if (ui.compactBtn) ui.compactBtn.disabled = true;
+          if (dialogue && dialogue.dispose) dialogue.dispose();
+          dialogue = makeDialogue();
+          var clip = host.querySelector('.dialogue-attach');
+          if (clip) clip.after(bar); else host.querySelector('.dialogue-composer').prepend(bar);
+          dialogue.connection(false);
+          renderList();
+          status('');
+          showModel();
+          loadStatusAndModels();
+        };
+        dialogue = makeDialogue();
         if (P.loadMarkdown) P.loadMarkdown().then(function () { if (dialogue.renderMarkdown) dialogue.renderMarkdown(); }, function () {});
         var clip = host.querySelector('.dialogue-attach');
         if (clip) clip.after(bar); else host.querySelector('.dialogue-composer').prepend(bar);

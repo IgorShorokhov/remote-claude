@@ -8,7 +8,10 @@ from . import config
 
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,190}(?:\[1m\])?")
 LATEST = {'opus': 'claude-opus-5-5', 'sonnet': 'claude-sonnet-5-5', 'haiku': 'claude-haiku-5-5', 'fable': 'claude-fable-5-2'}
+DEFAULT = LATEST['sonnet']
+DEFAULT_EFFORT = 'low'
 ALIASES = tuple(LATEST.values()) + ('claude-fable-5-1',)
+OBSERVED_SUFFIX = re.compile(r'(?:\[1m\]|-\d{8})+$')
 OPUSPLAN = 'opusplan'
 NOTES = {'claude-fable-5-2': 'Pro launch offer until Nov 16, then usage credits', 'claude-fable-5-1': 'Needs usage credits', OPUSPLAN: 'Opus in plan mode, Sonnet otherwise'}
 FULL_RE = re.compile(r'claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?')
@@ -25,6 +28,10 @@ def valid(value):
 
 def canonical(value):
     return LATEST.get(value, value) if isinstance(value, str) else value
+
+
+def observed(value):
+    return OBSERVED_SUFFIX.sub('', value) if isinstance(value, str) else value
 
 
 def label(value):
@@ -93,7 +100,7 @@ def catalog():
         allowed = {canonical(v) for v in restriction if valid(v)}
         rows = {k: v for k, v in rows.items() if k in allowed}
     default = environment.get('ANTHROPIC_MODEL') or managed.get('model') or user.get('model') or environment.get('ANTHROPIC_DEFAULT_MODEL')
-    return {'models': list(rows.values()), 'preferred': LATEST['sonnet'],
+    return {'models': list(rows.values()), 'preferred': DEFAULT,
             'default': default if valid(default) else None, 'verified': False,
             'note': 'Configured options only. Check the active model with /status.'}
 
@@ -106,3 +113,54 @@ def validate(value):
         from .tmuxctl import TmuxError
         raise TmuxError(400, 'Model not in configured list')
     return value
+
+
+# Effort levels per model, as the Claude CLI's own model table states them (CLI 2.1.326, read-only from the binary, 25 November 2026).
+# A model not in the table keeps all five levels: the CLI refuses what it does not take, and the answer shows in the chat.
+ALL_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+NO_XHIGH = ('low', 'medium', 'high', 'max')
+EFFORTS = {
+    'claude-opus-5-5': ALL_EFFORTS, 'claude-opus-5': ALL_EFFORTS, 'claude-opus-4-8': ALL_EFFORTS, 'claude-opus-4-7': ALL_EFFORTS,
+    'claude-opus-4-6': NO_XHIGH, 'claude-sonnet-5-5': ALL_EFFORTS, 'claude-sonnet-5': ALL_EFFORTS, 'claude-sonnet-4-6': NO_XHIGH,
+    'claude-haiku-5-5': ALL_EFFORTS, 'claude-fable-5-2': ALL_EFFORTS, 'claude-fable-5-1': ALL_EFFORTS, 'claude-fable-5': ALL_EFFORTS,
+}
+# Models the CLI's own "More models" list holds and the portal did not offer before. Mythos is a preview and is left out.
+EXTRA = (('claude-opus-5', 'Opus 5'), ('claude-opus-4-8', 'Opus 4.8'), ('claude-opus-4-7', 'Opus 4.7'), ('claude-opus-4-6', 'Opus 4.6'),
+         ('claude-sonnet-5', 'Sonnet 5'), ('claude-sonnet-4-6', 'Sonnet 4.6'), ('claude-fable-5', 'Fable 5'))
+
+
+def efforts_for(model) -> tuple:
+    """The effort levels a model takes. An alias or unknown id gets the levels of the model it resolves to, else all five."""
+    value = canonical(model) if isinstance(model, str) else None
+    if value == OPUSPLAN:
+        return ALL_EFFORTS
+    return EFFORTS.get(value or '', ALL_EFFORTS)
+
+
+def fit_effort(model, effort) -> str:
+    """The level to launch with: the asked one when the model takes it, else the nearest one it takes; a tie rounds up, never down."""
+    levels = efforts_for(model)
+    if effort in levels:
+        return effort
+    asked = ALL_EFFORTS.index(effort) if effort in ALL_EFFORTS else ALL_EFFORTS.index(DEFAULT_EFFORT)
+    return min(levels, key=lambda level: (abs(ALL_EFFORTS.index(level) - asked), -ALL_EFFORTS.index(level)))
+
+
+def merge_rows(cli_rows: list[dict]) -> list[dict]:
+    """The CLI's own model rows first, then the extra models the portal knows, each with the levels it takes."""
+    rows, seen = [], set()
+    for entry in cli_rows:
+        value = entry.get('value')
+        ident = value if value in ('default', OPUSPLAN) else (entry.get('resolvedModel') or value)
+        if not isinstance(ident, str) or ident in seen:
+            continue
+        seen.add(ident)
+        row = {'id': ident, 'label': entry.get('displayName') or ident, 'position': len(rows) + 1, 'enabled': True}
+        if ident != 'default':
+            row['efforts'] = list(efforts_for(ident))
+        rows.append(row)
+    for ident, label in EXTRA:
+        if ident not in seen:
+            seen.add(ident)
+            rows.append({'id': ident, 'label': label, 'position': len(rows) + 1, 'enabled': True, 'efforts': list(efforts_for(ident))})
+    return rows

@@ -26,6 +26,7 @@ from pathlib import Path
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 
 from . import ext, users
+from .tasks import keep
 
 BROWSER_TOOLS = frozenset({
     "tabs_list", "tab_open", "tab_close", "tab_focus", "tab_navigate", "tab_allow",
@@ -147,7 +148,7 @@ class Hub:
         device = self.devices.get(tid)
         if device is not None:
             self.drop(device)
-            asyncio.ensure_future(_close(device.ws, 1008))
+            keep(asyncio.ensure_future(_close(device.ws, 1008)))
 
     async def call(self, tool: str, args: dict | None = None, timeout: float = CALL_TIMEOUT, device: str | None = None, uid: str | None = None):
         if tool not in TOOLS:
@@ -177,7 +178,7 @@ class Hub:
         self.devices[device.tid] = device
         if old is not None:
             old.fail_all(BridgeError("disconnected", "The device reconnected."))
-            asyncio.ensure_future(_close(old.ws, 1000))
+            keep(asyncio.ensure_future(_close(old.ws, 1000)))
 
     def drop(self, device: Device) -> None:
         if self.devices.get(device.tid) is device:
@@ -262,6 +263,8 @@ async def serve_extension(ws: WebSocket, hub: Hub, roles, accounts=None) -> None
                 future = device.pending.get(message.get("id"))
                 if whole is not None and future is not None and not future.done():
                     future.set_result(whole)
+    except WebSocketDisconnect:
+        pass  # the device went away while a pong or an update was being sent: not an error, the cleanup below runs
     finally:
         hub.drop(device)
         await _close(ws, 1000)

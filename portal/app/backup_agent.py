@@ -7,6 +7,7 @@ import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 import re
 import sqlite3
 import stat
@@ -17,11 +18,11 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 import io
 import json
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import shlex
 from urllib.parse import quote
 
-from . import api_agent_run, api_agent_tools, config, outbox, uploads
+from . import api_agent_run, api_agent_tools, config, outbox, provider_errors, provider_store, uploads
 
 
 class ChatInput(BaseModel):
@@ -40,19 +41,7 @@ class MessageInput(BaseModel):
 
 
 def transport_key():
-    path = key_path()
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd) as stream:
-            mode = os.fstat(stream.fileno())
-            if not stat.S_ISREG(mode.st_mode) or mode.st_mode & 0o777 != 0o600 or mode.st_uid != os.geteuid():
-                raise ValueError('permissions')
-            key = stream.read(4097).strip()
-        if not key or len(key) > 4096 or not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key):
-            raise ValueError('invalid key')
-        return key
-    except (OSError, ValueError):
-        raise HTTPException(503, 'The API Agent key is unavailable') from None
+    return provider_store.read_key_file(key_path(), 'The API Agent key is unavailable')
 
 
 def transport_client():
@@ -61,22 +50,7 @@ def transport_client():
 
 def state_dir():
     path = Path(os.environ.get('PORTAL_BACKUP_STATE', str(config.HOME / '.local/state/agent-portal/backup-agent')))
-    try:
-        path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        info = path.lstat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-            raise OSError('unsafe backup state directory')
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            opened = os.fstat(fd)
-            if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-                raise OSError('backup state directory changed')
-            os.fchmod(fd, 0o700)
-        finally:
-            os.close(fd)
-    except OSError:
-        raise HTTPException(503, 'API Agent local storage is unavailable') from None
-    return path
+    return provider_store.safe_state_dir(path, 'API Agent local storage is unavailable')
 
 
 @contextmanager
@@ -263,19 +237,9 @@ def run_pc_command(command: str, timeout: int = 60) -> tuple[str, str, int]:
 
 
 DEFAULT_PROVIDER_URL = 'https://plusvibeapi.ru/v1'
-
-
-def validate_base_url(value):
-    if not isinstance(value, str) or not 1 <= len(value) <= 256 or any(ord(c) < 33 or ord(c) > 126 for c in value):
-        raise ValueError('base_url')
-    parts = urlsplit(value)
-    if parts.scheme != 'https' or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment:
-        raise ValueError('base_url')
-    try:
-        parts.port
-    except ValueError:
-        raise ValueError('base_url') from None
-    return value.rstrip('/')
+DEFAULT_PROVIDER_NAME = 'plus_vibe_api'
+validate_base_url = provider_store.validate_base_url
+write_private = provider_store.write_private
 
 
 def provider_path():
@@ -283,38 +247,13 @@ def provider_path():
 
 
 def provider_config():
-    path = provider_path()
-    if not path.exists():
-        return {'base_url': DEFAULT_PROVIDER_URL, 'name': 'plus_vibe_api'}
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd) as stream:
-            mode = os.fstat(stream.fileno())
-            if not stat.S_ISREG(mode.st_mode) or mode.st_mode & 0o777 != 0o600 or mode.st_uid != os.geteuid():
-                raise ValueError('permissions')
-            data = json.load(stream)
-        name = data.get('name')
-        if name not in ('plus_vibe_api', 'custom'):
-            raise ValueError('name')
-        return {'base_url': validate_base_url(data.get('base_url')), 'name': name}
-    except (OSError, ValueError, TypeError):
-        raise HTTPException(503, 'The API Agent provider settings are unavailable') from None
+    return provider_store.read_provider_file(
+        provider_path(), DEFAULT_PROVIDER_URL, DEFAULT_PROVIDER_NAME, 'The API Agent provider settings are unavailable'
+    )
 
 
 def write_provider(base_url):
-    name = 'plus_vibe_api' if base_url == DEFAULT_PROVIDER_URL else 'custom'
-    return json.dumps({'name': name, 'base_url': base_url})
-
-
-def write_private(target, text):
-    temp = target.with_name(f'{target.name}.{uuid.uuid4().hex}.tmp')
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as dest:
-        os.fchmod(dest.fileno(), 0o600)
-        dest.write(text)
-        dest.flush()
-        os.fsync(dest.fileno())
-    os.replace(temp, target)
+    return provider_store.format_provider(base_url, DEFAULT_PROVIDER_URL, DEFAULT_PROVIDER_NAME)
 
 
 def key_path():
@@ -322,33 +261,11 @@ def key_path():
 
 
 def provider_status():
-    ready = False
-    key_status = 'no key set'
-    if key_path().exists():
-        try:
-            transport_key()
-            ready = True
-            key_status = 'key set; checked through the model list'
-        except HTTPException:
-            key_status = 'key unavailable or unsafe permissions'
-    return {'provider': provider_config()['name'], 'ready': ready,
-            'provider_status': 'provider configured' if ready else 'provider not connected',
-            'key_status': key_status}
+    return provider_store.status_snapshot(key_path(), transport_key, provider_config())
 
 
 def provider_request(method, endpoint, payload=None):
-    key = transport_key()
-    base_url = provider_config()['base_url']
-    try:
-        with transport_client() as client:
-            response = client.request(method, base_url + endpoint,
-                                      headers={'Authorization': 'Bearer ' + key}, json=payload)
-            if response.status_code != 200:
-                # Never pass the provider's own status on: the page reads 401/403 and redirects from the portal as a lost sign-in.
-                raise HTTPException(502, f'Provider HTTP {response.status_code}; request refused, no automatic retry')
-            return response.json(), key
-    except (httpx.HTTPError, ValueError):
-        raise HTTPException(502, 'Provider: connection or response format error; request not retried') from None
+    return provider_store.request_json(transport_client, provider_config()['base_url'], transport_key(), method, endpoint, payload)
 
 
 def available_models():
@@ -374,36 +291,10 @@ def rows_of(db, sid):
     return out
 
 
-SHOWN_KINDS = ('user', 'assistant', 'thinking', 'tool', 'tool_result', 'interrupted')
+SHOWN_KINDS = provider_store.CLASSIC_SHOWN_KINDS
 
 
-def page_items(rows, busy):
-    """Items in the format of Code Web's transcript (transcript.py), so the same dialogue draws both."""
-    items = []
-    for r in rows:
-        if r['kind'] not in SHOWN_KINDS:
-            continue
-        extra = r['extra']
-        item = {'id': str(r['n']), 'kind': r['kind'], 'text': r['text'], 'ts': r['ts']}
-        if r['client_id']:
-            item['client_id'] = r['client_id']
-        if r['kind'] == 'assistant':
-            item['final'] = bool(extra.get('final', 'step' not in extra))
-        elif r['kind'] == 'tool':
-            item.update({'id': extra.get('id') or item['id'], 'name': extra.get('name') or 'tool',
-                         'args': extra.get('args') if 'args' in extra else r['text']})
-            item.pop('text')
-        elif r['kind'] == 'tool_result':
-            item.update({'tool_id': extra.get('tool_id', ''), 'error': bool(extra.get('error'))})
-        elif r['kind'] in ('turn_error', 'turn_unanswered') and extra.get('reason'):
-            item['reason'] = str(extra['reason'])[:600]
-        items.append(item)
-    # A turn cut by a portal restart: its question has no final answer and no turn is running.
-    if not busy:
-        last_user = max((i for i, it in enumerate(items) if it['kind'] == 'user'), default=None)
-        if last_user is not None and not any(it['kind'] == 'interrupted' or it.get('final') for it in items[last_user:]):
-            items.append({'id': 'cut', 'kind': 'interrupted', 'ts': items[-1]['ts']})
-    return items
+page_items = provider_store.classic_page_items
 
 
 def transcript_status(items):
@@ -444,62 +335,11 @@ def provider_ask(payload):
     return data
 
 
-VENDORS = (
-    ('Anthropic', ('claude', 'anthropic/')), ('OpenAI', ('gpt', 'openai/')), ('Google', ('gemini', 'gemma', 'google/')),
-    ('DeepSeek', ('deepseek',)), ('Qwen', ('qwen',)), ('xAI', ('grok', 'x-ai/')), ('Moonshot', ('kimi', 'moonshot')),
-    ('Zhipu', ('glm', 'z-ai/')), ('MiniMax', ('minimax',)), ('Xiaomi', ('mimo', 'xiaomi/')), ('Perplexity', ('perplexity/', 'sonar')),
-    ('Meta', ('llama',)), ('NVIDIA', ('nemotron',)), ('ByteDance', ('doubao',)), ('Tencent', ('hy3', 'hy4', 'tencent/')),
-)
-WORDS = {'gpt': 'GPT', 'glm': 'GLM', 'deepseek': 'DeepSeek', 'minimax': 'MiniMax', 'mimo': 'MiMo', 'hy3': 'HY3', 'hy4': 'HY4',
-         'llama': 'Llama', 'qwen3.8': 'Qwen3.8', 'qwen3.7': 'Qwen3.7', 'qwen3.6': 'Qwen3.6', 'ai': 'AI'}
-
-
-def vendor(model):
-    low = model.lower()
-    return next((name for name, marks in VENDORS if any(m in low for m in marks)), 'Other')
-
-
-def model_label(model):
-    """'anthropic/claude-opus-5' -> 'Claude Opus 5', 'openai/gpt-5.6-luna' -> 'GPT-5.6 Luna', 'deepseek-v4.1-flash' -> 'DeepSeek V4.1 Flash'.
-
-    A version split across dashes ('claude-opus-5-5', 'claude-fable-5-1') reads as one dotted number: a short number word after
-    another number word is joined, so the picker says 'Claude Opus 5.5' and not 'Claude Opus 5 5'. A build or date number
-    ('flash-1017', 'gpt-4-0613') stays separate on purpose.
-    """
-    name = model.split('/', 1)[-1].split(':', 1)[0]
-    words = name.split('-')
-    merged = []
-    for word in words:
-        if merged and word.isdigit() and len(word) <= 2 and merged[-1].replace('.', '').isdigit():
-            merged[-1] += '.' + word
-        else:
-            merged.append(word)
-    out = []
-    for word in merged:
-        low = word.lower()
-        if low in WORDS:
-            out.append(WORDS[low])
-        elif re.fullmatch(r'v?\d[\d.]*[a-z]?', low):
-            out.append(word.upper() if low.startswith('v') else word)
-        else:
-            out.append(word[:1].upper() + word[1:])
-    text = ' '.join(out)
-    text = re.sub(r'^GPT (\d)', r'GPT-\1', text)
-    return text + (' (free)' if model.endswith(':free') else '')
-
-
-def catalog(ids):
-    """The provider's chat models for the picker: grouped by maker, readable names, without embedding models."""
-    rows = [{'id': m, 'label': model_label(m), 'group': vendor(m)} for m in ids if 'embedding' not in m.lower()]
-    seen = {}
-    for row in rows:
-        seen.setdefault(row['label'], []).append(row)
-    for same in seen.values():
-        if len(same) > 1:
-            for row in same:
-                row['label'] += ' · ' + row['id']
-    order = [name for name, _ in VENDORS] + ['Other']
-    return sorted(rows, key=lambda r: (order.index(r['group']), r['label'].lower()))
+VENDORS = provider_store.VENDORS
+WORDS = provider_store.WORDS
+vendor = provider_store.vendor
+model_label = provider_store.model_label
+catalog = provider_store.catalog
 
 
 def last_model_path():
@@ -528,9 +368,28 @@ def short_title(text):
     return title if len(title) <= 60 else title[:57].rsplit(' ', 1)[0] + '…'
 
 
+class AutoModelInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    model: Literal['sonnet', 'opus']
+
+
 def build_router():
     router = APIRouter(prefix='/api/backup')
     router.add_api_route('/status', provider_status, methods=['GET'])
+
+    @router.get('/auto-model')
+    def auto_model_status():
+        from . import decision
+        return {'model': decision.auto_model(), 'models': list(decision.AUTO_MODELS), 'available': decision.configured()}
+
+    @router.put('/auto-model')
+    def auto_model_set(body: AutoModelInput):
+        from . import decision
+        try:
+            decision.store_auto_model(body.model)
+        except (OSError, HTTPException):
+            raise HTTPException(503, 'Configuration storage unavailable') from None
+        return auto_model_status()
 
     @router.get('/decision-key')
     def decision_key_status():
@@ -699,25 +558,17 @@ def build_router():
             get_chat(db, sid)
         return {'prompt': None}
 
+    @router.get('/chats/{sid}/transcript')
     @router.get('/sessions/{sid}/transcript')
     def transcript(sid: str, after: int | None = None, before: int | None = None, tail: int = 0, state: str = ''):
         with database() as db:
             get_chat(db, sid)
             rows = rows_of(db, sid)
-        items = page_items(rows, api_agent_run.running(sid))
-        total = len(items)
-        if before is not None:
-            end = max(0, min(before, total))
-            start = max(0, end - PAGE_ITEMS)
-        elif after is not None:
-            start = min(max(0, after), total)
-            end = total
-        else:
-            start = max(0, total - PAGE_ITEMS)
-            end = total
         busy = api_agent_run.running(sid)
+        items = page_items(rows, busy)
+        visible, start, total = provider_store.classic_slice_transcript(items, after, before, PAGE_ITEMS)
         status = transcript_status(items) if busy else 'idle'
-        return {'session_id': sid, 'bound': True, 'file': True, 'size': total, 'next': total, 'start': start, 'items': items[start:end], 'status': status}
+        return {'session_id': sid, 'bound': True, 'file': True, 'size': total, 'next': total, 'start': start, 'items': visible, 'status': status}
 
     @router.post('/chats/{sid}/messages', status_code=202)
     def send(sid: str, body: MessageInput):
@@ -769,6 +620,35 @@ def build_router():
         with database() as db:
             get_chat(db, sid)
         return {'stopped': api_agent_run.stop(sid)}
+
+    @router.post('/chats/{sid}/compact')
+    def compact(sid: str, parsed: provider_store.CompactInput):
+        if parsed.confirm != sid or not parsed.confirm_idle:
+            raise HTTPException(400, 'Confirm the chat is idle')
+        if not provider_status()['ready']:
+            raise HTTPException(503, 'provider not connected · no key set')
+        with chat_lock(sid):
+            with database() as db:
+                saved = get_chat(db, sid)
+                if not saved['model_selected'] or not saved['model']:
+                    raise HTTPException(422, 'Choose a model before compacting')
+                rows = rows_of(db, sid)
+            if not api_agent_run.history(rows):
+                raise HTTPException(409, 'Nothing to compact yet')
+            effort = saved['effort'] if saved['effort'] in api_agent_run.EFFORTS else None
+            secret = transport_key()
+
+            def save(kind, text_, extra):
+                with database() as db:
+                    event(db, sid, kind, text_.replace(secret, '[provider key hidden]'),
+                          extra=json.loads(json.dumps(extra or {}).replace(secret, '[provider key hidden]')) or None)
+
+            if api_agent_run.compact(
+                sid, saved['model'], effort, rows, provider_store.clean_instructions(parsed.instructions),
+                save, provider_ask, scrub=lambda s: s.replace(secret, '[provider key hidden]')
+            ) is None:
+                raise HTTPException(409, 'This API Agent chat is already running a task')
+        return {'started': True}
 
     @router.get('/chats/{sid}/live')
     def live(sid: str):

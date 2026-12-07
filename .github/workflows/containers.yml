@@ -1,0 +1,50 @@
+name: containers
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Python sources
+        run: python3 -m compileall -q portal/app
+      - name: Build images
+        run: |
+          docker build -t remote-claude-portal:local portal
+          docker build -t remote-claude-caddy:local -f deploy/caddy/Dockerfile .
+      - name: Smoke test
+        run: bash deploy/smoke.sh
+      - name: Compose test
+        run: |
+          printf 'PORTAL_HOST=portal.test.invalid\nOWNER_EMAIL=owner@test.invalid\nGOOGLE_CLIENT_ID=test.apps.example\nGOOGLE_CLIENT_SECRET=test\nCOOKIE_SECRET=%s\n' "$(openssl rand -base64 32 | tr '+/' '-_')" > deploy/.env
+          docker compose -f deploy/compose.yaml up -d --no-build
+          for _ in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/api/me || true)
+            [ "$code" = 302 ] && break
+            sleep 2
+          done
+          docker compose -f deploy/compose.yaml ps
+          [ "$code" = 302 ] || { docker compose -f deploy/compose.yaml logs; exit 1; }
+          docker compose -f deploy/compose.yaml down -v
+      - name: Publish images
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          for name in portal caddy; do
+            for tag in latest "${GITHUB_SHA::12}"; do
+              docker tag "remote-claude-$name:local" "ghcr.io/$owner/remote-claude-$name:$tag"
+              docker push "ghcr.io/$owner/remote-claude-$name:$tag"
+            done
+          done

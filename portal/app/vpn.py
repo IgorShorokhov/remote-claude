@@ -1,6 +1,6 @@
 """VPN section (decision 244): the Happ subscription of the server's VPN for every account, and the owner's WARP switch.
 
-Tailscale is gone from the section: it is blocked in Russia. The VPN is Xray Reality and Hysteria2 on the portal's own server.
+Tailscale is gone from the section: it is blocked in Russia. The VPN is Xray on the portal's own server: Reality entries plus two TLS entries behind the site (Hysteria2 was removed).
 - The subscription address is written by the VPN script (vpn-play2go sub) to SUBSCRIPTION, readable by the agent-portal group;
   the master copy next to the keys stays root's. Without the file the section says the VPN is not set up on this server.
 - The WARP switch sends the VPN clients' traffic out through Cloudflare WARP instead of the server's own address. The portal runs with
@@ -21,8 +21,10 @@ STATUS = Path(os.environ.get("PORTAL_VPN_STATUS", "/run/agent-status/vpn/vpn.jso
 REQUEST = Path(os.environ.get("PORTAL_VPN_REQUEST", str(config.HOME / ".local" / "state" / "agent-portal" / "vpn-request")))
 JOURNAL = Path(os.environ.get("PORTAL_VPN_JOURNAL", str(config.HOME / ".local" / "state" / "agent-portal" / "vpn-journal.jsonl")))
 SERVERS = (
-    {"name": "VPS-XHTTP-Reality", "about": "VLESS через TCP 443: работает почти везде, начни с него"},
-    {"name": "VPS-Hysteria2", "about": "UDP, быстрее на хорошей связи; если не подключается, возвращайся к первому"},
+    {"name": "VPS-XHTTP-Reality", "about": "основной: VLESS через TCP 443, начни с него"},
+    {"name": "VPS-Vision-Reality", "about": "запасной: VLESS Vision на порту 2053, самый простой и понятный для любых приложений"},
+    {"name": "VPS-XHTTP-TLS", "about": "запасной: обычный HTTPS к сайту портала по настоящему сертификату, порт 443"},
+    {"name": "VPS-WS-TLS", "about": "запасной: WebSocket через HTTPS к сайту, подойдёт почти любому приложению"},
 )
 HAPP = "https://www.happ.su/"
 ACTIONS = ("on", "off")

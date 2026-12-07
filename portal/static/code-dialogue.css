@@ -71,6 +71,41 @@
 .tool-status{font-size:11px;color:#d6c391;flex-shrink:0}
 .tool-details{padding:0 14px 12px;font-size:11px;color:var(--muted)}
 .tool-details pre{max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:10px;background:#0f1218;border-radius:6px;font-size:12px;color:var(--text)}
+.tool-name{flex:none;font-weight:500;color:var(--text,inherit)}
+.tool-raw{display:block;margin:0 0 6px;font-family:ui-monospace,monospace;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+/* The work of one answer, as on claude.ai: one muted line (the current step while it runs, the count once done) with a chevron
+   after it. Opened, the steps sit in one bordered list aligned with the answer. Closed by default. */
+.activity-run{align-self:flex-start;width:min(100%,900px);color:var(--muted);font-size:14px;line-height:1.5}
+.activity-run>summary{display:flex;align-items:center;gap:8px;min-width:0;min-height:30px;padding:2px 0;cursor:pointer;list-style:none}
+.activity-run>summary::-webkit-details-marker{display:none}
+.activity-run>summary::after{content:'›';flex:none;color:var(--muted);font-size:17px;line-height:1;transition:transform .2s ease}
+.activity-run[open]>summary::after{transform:rotate(90deg)}
+.activity-run>summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+.activity-run-title{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted)}
+.activity-run.is-live .activity-run-title{color:var(--text,inherit)}
+.activity-run-meta{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.75}
+.activity-run .thinking-dots{position:relative;flex:none;width:20px;height:14px;gap:0}
+.activity-run .thinking-dots i{position:absolute;left:calc(50% - 2.5px);top:calc(50% - 2.5px);width:5px;height:5px;border-radius:50%;background:var(--accent,#d97757);animation:none}
+.activity-run .thinking-dots i:nth-child(1){--x:-7px}
+.activity-run .thinking-dots i:nth-child(3){--x:7px}
+.activity-run:not(.is-live)>summary .thinking-dots{display:none}
+.activity-run-body .thinking-dots i{animation:none!important}
+.activity-run-body{margin:6px 0 4px;border:1px solid var(--line,#3a4152);border-radius:12px;overflow:hidden}
+.activity-run-body>.tool-card,.activity-run-body>.dialogue-thought{width:100%;align-self:stretch;margin:0;border:0;border-radius:0;background:transparent}
+.activity-run-body>*+*{border-top:1px solid var(--line,#3a4152)}
+.activity-run-body>.dialogue-thought{padding:9px 14px}
+.activity-run-body .tool-card summary{flex-wrap:nowrap;min-width:0;gap:8px;padding:10px 14px;font-size:14px;min-height:40px}
+.activity-run-body .tool-card summary::before{display:none}
+.activity-run-body .tool-card summary::after{content:'›';flex:none;margin-left:auto;color:var(--muted);font-size:17px;line-height:1;transition:transform .2s ease}
+.activity-run-body .tool-card[open] summary::after{transform:rotate(90deg)}
+.activity-run-body .tool-name{flex:none;font-weight:400;color:var(--muted)}
+.activity-run-body .tool-args{flex:0 1 auto;min-width:0;font-family:inherit;font-size:14px;color:var(--text,inherit)}
+.activity-run-body .tool-card .tool-status{flex:none;flex-basis:auto;padding-left:0;margin-left:0;white-space:nowrap;font-size:12px}
+.activity-run-body .tool-card[data-state="done"] .tool-status{display:none}
+.activity-run-body .tool-card.tool-error .tool-status{color:#e08a8a}
+.activity-run-body .tool-card .tool-details{padding:0 14px 12px}
+.dlg-touch .activity-run>summary{min-height:44px}
+@media (prefers-reduced-motion:reduce){.activity-run>summary::after,.activity-run-body .tool-card summary::after{transition:none}}
 .dialogue-service{color:var(--muted);font-size:11px;border:1px dashed var(--line);border-radius:8px;padding:8px 10px}
 .dialogue-service summary{cursor:pointer}
 .dialogue-service pre{max-height:200px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -129,6 +164,10 @@
 .dialogue-file-x{border:0;background:none;color:inherit;font-size:16px;line-height:1;cursor:pointer;min-width:28px;min-height:28px;border-radius:50%}
 .dialogue-file-x:hover{background:var(--line)}
 .dialogue-attach-error{font-size:12px;color:#d9534f;margin-bottom:6px}
+.dialogue-send-failed{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:0 10px;border:1px solid #d9534f;border-radius:999px;background:transparent;color:#d9534f;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.dialogue-send-failed:hover{background:#d9534f1a}
+.dialogue-send-failed[hidden]{display:none}
+.dialogue-send-failed-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#d9534f}
 .dialogue-composer.dragging{outline:2px dashed var(--accent,#c96442);outline-offset:2px}
 .dlg-touch .dialogue-composer{flex-wrap:wrap}
 .dlg-touch .dialogue-files,.dlg-touch .dialogue-attach-error{flex-basis:100%}
@@ -147,19 +186,20 @@
 .code-dialogue .message-status{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:6px;font-size:12px;color:var(--muted,#888)}
 .code-dialogue .message-failed .message-status{color:#d9534f}
 .code-dialogue .message-retry{padding:2px 10px;font-size:12px}
-.dialogue-actions .dialogue-usage-btn,.dlg-touch .dialogue-actions .dialogue-usage-btn{margin-right:auto;width:auto;min-width:0;padding:0 12px;border-radius:999px;font-size:12px;font-weight:600;background:#2b2520;border:1px solid #4a3d33;color:#e8b796}
-.dialogue-actions .dialogue-usage-btn[aria-expanded=true]{border-color:#d97757;color:#f0d2bd}
-.dialogue-usage{position:fixed;left:8px;top:8px;z-index:1000;overflow-y:auto;width:min(300px,calc(100vw - 32px));box-sizing:border-box;padding:12px 14px;border:1px solid #4a3d33;border-radius:12px;background:#1f1b18;color:#efe6dc;box-shadow:0 10px 30px #0008;font-family:Montserrat,system-ui,sans-serif;text-align:left}
+.dialogue-actions .dialogue-usage-btn,.dlg-touch .dialogue-actions .dialogue-usage-btn{margin-right:auto;width:auto;min-width:0;padding:0 12px;border-radius:999px;font-size:12px;font-weight:600;background:var(--soft);border:1px solid var(--line);color:var(--text)}
+.dialogue-actions .dialogue-usage-btn[aria-expanded=true]{border-color:var(--accent);color:var(--accent)}
+.dialogue-usage{position:fixed;left:8px;top:8px;z-index:1000;overflow-y:auto;width:min(300px,calc(100vw - 32px));box-sizing:border-box;padding:14px 16px;border:1px solid var(--line-strong);border-radius:14px;background:var(--card);color:var(--text);box-shadow:0 12px 32px rgba(0,0,0,.2);font-family:Montserrat,system-ui,sans-serif;text-align:left}
 .dialogue-composer{position:relative}
 .usage-row+.usage-row{margin-top:12px}
 .usage-head{display:flex;justify-content:space-between;gap:10px;font-size:13px}
-.usage-head b{color:#e8b796}
-.usage-bar{height:6px;margin:6px 0 4px;border-radius:3px;background:#3a302a;overflow:hidden}
-.usage-fill{display:block;height:100%;background:#d97757}
-.usage-fill.hot{background:#c4453a}
-.usage-reset{font-size:11px;color:#bba99a}
-.usage-off{font-size:13px;font-weight:600;color:#e8b796}
-.usage-time{margin-top:10px;font-size:10px;color:#8f8073}
+.usage-head b{color:var(--text);font-weight:600}
+.usage-head span{color:var(--muted)}
+.usage-bar{height:8px;margin:6px 0 4px;border-radius:999px;background:var(--soft);box-shadow:inset 0 0 0 1px var(--line);overflow:hidden}
+.usage-fill{display:block;height:100%;width:0;border-radius:999px;background:var(--accent);transition:width .6s cubic-bezier(.22,1,.36,1),background-color .3s}
+.usage-fill.hot{background:#d14d43}
+.usage-reset{font-size:11px;color:var(--muted)}
+.usage-off{font-size:13px;font-weight:600;color:var(--text)}
+.usage-time{margin-top:10px;font-size:10.5px;color:var(--muted)}
 .dialogue-thinking{align-self:flex-start;max-width:min(85%,900px);padding:14px 16px;border-radius:12px;border:1px solid var(--line);background:var(--card);line-height:1.6}
 .dialogue-thinking:not([hidden]){animation:motion-fade .2s ease-out}
 .dialogue-thinking[hidden]{display:none}
@@ -377,6 +417,7 @@ html[data-theme=dark]{--tone-blue:#1f2d45;--tone-purple:#2c2545;--tone-green:#1d
 .md-tl-item{position:relative;display:flex;gap:12px;padding-bottom:14px}
 .md-tl-item:not(:last-child)::before{content:"";position:absolute;left:10px;top:28px;bottom:2px;width:2px;background:var(--line)}
 .md-tl-n{flex:none;width:22px;height:22px;line-height:22px;text-align:center;font-size:var(--md-s);color:var(--muted)}
+.md-tl-body{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
 .md-tl-title{font-weight:600}
 .md-tl-desc{margin-top:2px;font-size:var(--md-m);color:var(--muted)}
 .md-tile{padding:14px 16px;border:1px solid var(--line);border-radius:12px}
@@ -441,15 +482,15 @@ html[data-theme=dark]{--tone-blue:#1f2d45;--tone-purple:#2c2545;--tone-green:#1d
 @keyframes dlg-depth{0%,100%{scale:1;opacity:1}50%{scale:.55;opacity:.5}}
 
 /* Searching or reading the web: the row sweeps from side to side, the leading ball brightest. */
-[data-mode="search"] .thinking-dots i,[data-mode="web"] .thinking-dots i{animation:dlg-scan 1.1s cubic-bezier(.45,0,.55,1) infinite alternate}
-[data-mode="search"] .thinking-dots i:nth-child(2),[data-mode="web"] .thinking-dots i:nth-child(2){animation-delay:.07s}
-[data-mode="search"] .thinking-dots i:nth-child(3),[data-mode="web"] .thinking-dots i:nth-child(3){animation-delay:.14s}
+[data-mode="search"] .thinking-dots i,[data-mode="web"] .thinking-dots i,[data-mode="browser"] .thinking-dots i,[data-mode="screen"] .thinking-dots i{animation:dlg-scan 1.1s cubic-bezier(.45,0,.55,1) infinite alternate}
+[data-mode="search"] .thinking-dots i:nth-child(2),[data-mode="web"] .thinking-dots i:nth-child(2),[data-mode="browser"] .thinking-dots i:nth-child(2),[data-mode="screen"] .thinking-dots i:nth-child(2){animation-delay:.07s}
+[data-mode="search"] .thinking-dots i:nth-child(3),[data-mode="web"] .thinking-dots i:nth-child(3),[data-mode="browser"] .thinking-dots i:nth-child(3),[data-mode="screen"] .thinking-dots i:nth-child(3){animation-delay:.14s}
 @keyframes dlg-scan{from{transform:translate(calc(var(--x) - 3px),0);opacity:.4}to{transform:translate(calc(var(--x) + 3px),0);opacity:1}}
 
 /* Running a command: the balls light up in turn, like a cursor stepping along. */
-[data-mode="run"] .thinking-dots i,[data-mode="task"] .thinking-dots i,[data-mode="tool"] .thinking-dots i{animation:dlg-step 1.05s steps(1,end) infinite,dlg-pop 1.05s ease-out infinite}
-[data-mode="run"] .thinking-dots i:nth-child(2),[data-mode="task"] .thinking-dots i:nth-child(2),[data-mode="tool"] .thinking-dots i:nth-child(2){animation-delay:.35s,.35s}
-[data-mode="run"] .thinking-dots i:nth-child(3),[data-mode="task"] .thinking-dots i:nth-child(3),[data-mode="tool"] .thinking-dots i:nth-child(3){animation-delay:.7s,.7s}
+[data-mode="run"] .thinking-dots i,[data-mode="task"] .thinking-dots i,[data-mode="tool"] .thinking-dots i,[data-mode="plan"] .thinking-dots i{animation:dlg-step 1.05s steps(1,end) infinite,dlg-pop 1.05s ease-out infinite}
+[data-mode="run"] .thinking-dots i:nth-child(2),[data-mode="task"] .thinking-dots i:nth-child(2),[data-mode="tool"] .thinking-dots i:nth-child(2),[data-mode="plan"] .thinking-dots i:nth-child(2){animation-delay:.35s,.35s}
+[data-mode="run"] .thinking-dots i:nth-child(3),[data-mode="task"] .thinking-dots i:nth-child(3),[data-mode="tool"] .thinking-dots i:nth-child(3),[data-mode="plan"] .thinking-dots i:nth-child(3){animation-delay:.7s,.7s}
 @keyframes dlg-step{0%{opacity:1}33%,100%{opacity:.25}}
 @keyframes dlg-pop{0%{scale:1.25}33%,100%{scale:.8}}
 
@@ -487,3 +528,14 @@ html[data-theme=dark]{--tone-blue:#1f2d45;--tone-purple:#2c2545;--tone-green:#1d
   .thinking-dots,.thinking-dots i{animation:none!important}
   .thinking-dots i{transform:translate(var(--x),0)!important;scale:1!important;opacity:.8!important}
 }
+
+.usage-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.usage-top b{font-size:11.5px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.usage-more{display:inline-flex;align-items:center;gap:3px;min-height:24px;padding:2px 9px;border:1px solid var(--line);border-radius:999px;background:none;color:var(--accent);font:inherit;font-size:11px;font-weight:550;cursor:pointer;transition:background .2s,transform .2s}
+.usage-more i{font-style:normal;transition:transform .2s}
+.usage-more:hover{background:var(--soft)}.usage-more:hover i{transform:translateX(2px)}
+.usage-wait{animation:usage-pulse 1.2s ease-in-out infinite}
+@keyframes usage-pulse{50%{opacity:.45}}
+.dialogue-usage:not([hidden]){animation:usage-pop .2s cubic-bezier(.22,1,.36,1)}
+@keyframes usage-pop{from{opacity:0;transform:translateY(6px) scale(.98)}}
+@media (prefers-reduced-motion:reduce){.usage-fill{transition:none}.usage-wait,.dialogue-usage:not([hidden]){animation:none}}

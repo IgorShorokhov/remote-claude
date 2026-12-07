@@ -1,0 +1,125 @@
+name: remote-claude
+
+x-portal: &portal
+  image: ${PORTAL_IMAGE:-remote-claude-portal:local}
+  build:
+    context: ../portal
+  restart: unless-stopped
+
+services:
+  host:
+    <<: *portal
+    command: ["host"]
+    environment:
+      AGENT_HOST_SOCKET: /run/agent-host/host.sock
+      HTTPS_PROXY: ${CLAUDE_PROXY:-}
+      HTTP_PROXY: ${CLAUDE_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1
+    volumes:
+      - home:/home/claude
+      - config:/etc/agent-system
+      - run-host:/run/agent-host
+
+  portal:
+    <<: *portal
+    depends_on: [host]
+    environment:
+      PORTAL_HOST: ${PORTAL_HOST:?set PORTAL_HOST in .env}
+      PORTAL_OWNER_EMAIL: ${OWNER_EMAIL:?set OWNER_EMAIL in .env}
+      PORTAL_AGENT_HOST_SOCKET: /run/agent-host/host.sock
+      PORTAL_FEATURES: ${PORTAL_FEATURES:-prompts,skills,instructions,memory,console,education}
+      HTTPS_PROXY: ${CLAUDE_PROXY:-}
+      HTTP_PROXY: ${CLAUDE_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,::1
+    volumes:
+      - home:/home/claude
+      - config:/etc/agent-system
+      - run-host:/run/agent-host
+      - run-portal:/run/agent-portal
+    healthcheck:
+      test: ["CMD", "test", "-S", "/run/agent-portal/portal.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  caddy:
+    image: ${CADDY_IMAGE:-remote-claude-caddy:local}
+    build:
+      context: ..
+      dockerfile: deploy/caddy/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      portal:
+        condition: service_healthy
+    environment:
+      PORTAL_HOST: ${PORTAL_HOST}
+    volumes:
+      - config:/etc/agent-system
+      - run-portal:/run/agent-portal
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+
+  auth:
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.5
+    restart: unless-stopped
+    depends_on: [caddy]
+    environment:
+      OAUTH2_PROXY_PROVIDER: google
+      OAUTH2_PROXY_SCOPE: openid email profile
+      OAUTH2_PROXY_CLIENT_ID: ${GOOGLE_CLIENT_ID:?set GOOGLE_CLIENT_ID in .env}
+      OAUTH2_PROXY_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?set GOOGLE_CLIENT_SECRET in .env}
+      OAUTH2_PROXY_COOKIE_SECRET: ${COOKIE_SECRET:?set COOKIE_SECRET in .env}
+      OAUTH2_PROXY_REDIRECT_URL: https://${PORTAL_HOST}/oauth2/callback
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_UPSTREAMS: static://202
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_AUTHENTICATED_EMAILS_FILE: /etc/agent-system/allowed-emails.txt
+      OAUTH2_PROXY_COOKIE_NAME: __Host-oauth2
+      OAUTH2_PROXY_COOKIE_SECURE: "true"
+      OAUTH2_PROXY_COOKIE_SAMESITE: lax
+      OAUTH2_PROXY_COOKIE_EXPIRE: 168h
+      OAUTH2_PROXY_SESSION_COOKIE_MINIMAL: "true"
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_COOKIE_CSRF_PER_REQUEST: "true"
+    volumes:
+      - config:/etc/agent-system:ro
+
+  front:
+    image: docker.io/library/caddy:2.11-alpine
+    profiles: [tls]
+    restart: unless-stopped
+    depends_on: [caddy]
+    environment:
+      PORTAL_HOST: ${PORTAL_HOST}
+      ACME_EMAIL: ${OWNER_EMAIL}
+    volumes:
+      - ./front.Caddyfile:/etc/caddy/Caddyfile:ro
+      - front-data:/data
+    ports:
+      - "80:80"
+      - "443:443"
+
+  education:
+    image: ${EDUCATION_IMAGE:-remote-claude-education:local}
+    profiles: [education]
+    build:
+      context: ${EDUCATION_CONTEXT:-../education}
+    restart: unless-stopped
+    depends_on: [portal]
+    command: ["python3", "manage.py", "runserver", "--host", "0.0.0.0", "--port", "8091", "--no-seed"]
+    environment:
+      REPETITOR_TRUST_PROXY: "1"
+      REPETITOR_AI_BACKEND: claude
+      REPETITOR_CLAUDE_SOCKET: /run/agent-portal/portal.sock
+    volumes:
+      - education:/data/education
+      - run-portal:/run/agent-portal
+
+volumes:
+  home:
+  config:
+  run-host:
+  run-portal:
+  front-data:
+  education:

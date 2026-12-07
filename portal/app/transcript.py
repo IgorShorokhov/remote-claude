@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -8,8 +9,17 @@ from .history import UUID_RE, prompt, submission
 MAX_READ = 1 << 20
 # Newest-first pages: enough items to fill a screen, read in blocks so huge lines (base64 images) stay whole.
 PAGE_ITEMS = 80
+KEPT_TURNS = 3
+KEPT_ITEMS = 24
+KEPT_RECORDS = 600
+CONTEXT_READ = 4 * 1024 * 1024
+CONTEXT_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 BACK_BLOCK = 256 << 10
 INTERRUPT = "[Request interrupted by user"
+AGENT_TOOLS = ("Agent", "Task")
+TOOL_USE_ID_RE = re.compile(r"<tool-use-id>\s*([^<\s]{1,200})\s*</tool-use-id>")
+NOTICE_STATUS_RE = re.compile(r"<status>\s*([a-z_]{1,40})\s*</status>")
+NOTICE_DURATION_RE = re.compile(r"<duration_ms>\s*(\d{1,12})\s*</duration_ms>")
 
 
 def locate(base: Path, sid: str) -> Path | None:
@@ -46,6 +56,44 @@ def _args(name: str, data) -> str:
         if isinstance(data.get(key), str):
             return data[key]
     return json.dumps(data, ensure_ascii=False)
+
+
+def _agent_fields(name: str, data) -> dict:
+    if name not in AGENT_TOOLS or not isinstance(data, dict):
+        return {}
+    out = {}
+    for key, limit in (("description", 200), ("subagent_type", 80)):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            out[key] = value.strip()[:limit]
+    return out
+
+
+def _agent_result(record: dict, results: int) -> dict:
+    tur = record.get("toolUseResult")
+    if results != 1 or not isinstance(tur, dict) or not isinstance(tur.get("agentId"), str):
+        return {}
+    out = {}
+    if isinstance(tur.get("status"), str):
+        out["status"] = tur["status"][:40]
+    duration = tur.get("totalDurationMs")
+    if isinstance(duration, (int, float)) and not isinstance(duration, bool) and duration >= 0:
+        out["duration_ms"] = int(duration)
+    return out
+
+
+def _notice(text: str) -> dict:
+    out = {}
+    tool = TOOL_USE_ID_RE.search(text)
+    if tool:
+        out["tool_id"] = tool.group(1)
+    status = NOTICE_STATUS_RE.search(text)
+    if status:
+        out["status"] = status.group(1)
+    duration = NOTICE_DURATION_RE.search(text)
+    if duration:
+        out["duration_ms"] = int(duration.group(1))
+    return out
 
 
 def queued_prompt(d: dict, ts: str | None) -> list[dict]:
@@ -104,6 +152,7 @@ def entries(d: dict) -> list[dict]:
         user = None
         raw_text = "\n".join(p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))
         _, client_id = submission(raw_text)
+        results = sum(1 for p in content if isinstance(p, dict) and p.get("type") == "tool_result")
         for i, part in enumerate(content):
             if not isinstance(part, dict):
                 continue
@@ -119,11 +168,11 @@ def entries(d: dict) -> list[dict]:
                         out.append(user)
                     user["text"] = (user["text"] + "\n" + prompt(text)).strip()
                 elif text.lstrip().startswith("<task-notification>"):
-                    out.append({"kind": "wake", "id": f"{uid}:{i}", "ts": ts})
+                    out.append({"kind": "wake", "id": f"{uid}:{i}", "ts": ts, **_notice(text)})
             elif part.get("type") == "tool_result":
                 out.append({"kind": "tool_result", "tool_id": str(part.get("tool_use_id") or ""),
                             "text": _tool_text(part.get("content")),
-                            "error": bool(part.get("is_error")), "ts": ts})
+                            "error": bool(part.get("is_error")), "ts": ts, **_agent_result(d, results)})
         return out
     if not isinstance(content, list):
         return []
@@ -137,7 +186,7 @@ def entries(d: dict) -> list[dict]:
         elif part.get("type") == "tool_use":
             name = str(part.get("name") or "Tool")[:80]
             out.append({"kind": "tool", "id": str(part.get("id") or f"{uid}:{i}"), "name": name,
-                        "args": _args(name, part.get("input")), "ts": ts})
+                        "args": _args(name, part.get("input")), "ts": ts, **_agent_fields(name, part.get("input"))})
     if msg.get("stop_reason") == "end_turn" and out and out[-1]["kind"] != "thinking":
         out[-1]["final"] = True
     return out
@@ -180,6 +229,39 @@ def _open(path: Path):
     return os.fdopen(fd, 'rb'), info
 
 
+def _boundary(record) -> bool:
+    return isinstance(record, dict) and record.get("type") == "system" and record.get("subtype") == "compact_boundary"
+
+
+def context_tokens(path: Path) -> tuple[int, str]:
+    """Tokens in the model's context after the latest answer, and that answer's id; (0, "") after a compaction or if unknown."""
+    f, info = _open(path)
+    if f is None:
+        return 0, ""
+    with f:
+        f.seek(max(0, info.st_size - CONTEXT_READ))
+        lines = f.read().splitlines()
+    for raw in reversed(lines):
+        if b'"usage"' not in raw and b'"compact_boundary"' not in raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if _boundary(record):
+            return 0, ""
+        if not isinstance(record, dict) or record.get("type") != "assistant" or record.get("isSidechain"):
+            continue
+        message = record.get("message")
+        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(usage, dict):
+            continue
+        total = sum(value for value in (usage.get(key) for key in CONTEXT_KEYS) if isinstance(value, int))
+        if total > 0:
+            return total, str(record.get("uuid") or "")
+    return 0, ""
+
+
 def read_back(path: Path, before: int | None = None) -> dict:
     """Whole records ending at `before` (default: end of file), read backwards until a page is full.
 
@@ -194,7 +276,9 @@ def read_back(path: Path, before: int | None = None) -> dict:
         end = size if before is None or not 0 <= before <= size else before
         items: list[dict] = []
         buf, lo, start, nxt = b'', end, end, end
-        while start > 0 and len(items) < PAGE_ITEMS:
+        kept: list[dict] | None = None
+        scanned = 0
+        while start > 0 and (kept is not None or len(items) < PAGE_ITEMS):
             cut = buf.rfind(b'\n', 0, max(0, len(buf) - 1))
             if cut < 0 and lo > 0:
                 lo, prev = max(0, lo - max(BACK_BLOCK, len(buf))), lo
@@ -209,10 +293,20 @@ def read_back(path: Path, before: int | None = None) -> dict:
                 if start + len(line) == size and not line.endswith(b'\n'):
                     nxt = start
                 continue
-            items[:0] = entries(record)
-            if isinstance(record, dict) and record.get("type") == "system" and record.get("subtype") == "compact_boundary":
-                start = 0  # a compacted chat starts here: what came before is not shown
+            if kept is None:
+                items[:0] = entries(record)
+                if _boundary(record):
+                    kept = []  # a compacted chat shows only the last messages from before the compaction
+                continue
+            if _boundary(record):
                 break
+            kept[:0] = [item for item in entries(record) if item["kind"] in ("user", "assistant")]
+            scanned += 1
+            turns = sum(item["kind"] == "user" for item in kept)
+            if turns >= KEPT_TURNS or scanned >= KEPT_RECORDS or (turns and len(kept) >= KEPT_ITEMS):
+                break
+        if kept is not None:
+            items[:0], start = kept[-KEPT_ITEMS:], 0
         return {"items": items, "start": start, "next": nxt, "size": size}
 
 

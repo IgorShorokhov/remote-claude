@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard, is_admin
-from . import agentctl, backupinfo, chat_lifecycle, cli_controls, cli_prompt, config, decision, dictation, fileview, fsroots, models, pcguard, syncinfo, term, tmuxctl, transcript, uploads, usage
+from . import agentctl, backupinfo, chat_lifecycle, chat_models, cli_controls, cli_prompt, config, decision, dictation, fileview, fsroots, models, pcguard, syncinfo, temporary, term, tmuxctl, transcript, uploads, usage, usage_stats
 from .history import UUID_RE, HistoryIndex
 from .model_observation import ModelObserver
 
@@ -145,7 +145,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         data = await asyncio.to_thread(models.catalog)
         if decision.available():
             auto = {'id': decision.AUTO, 'label': 'Auto', 'source': 'auto', 'note': 'Automatic: model and effort are chosen for you'}
-            data = {**data, 'models': [auto, *data['models']], 'preferred': decision.AUTO}
+            data = {**data, 'models': [auto, *data['models']]}
         return data
 
     @r.get("/api/sessions")
@@ -199,7 +199,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         if not tmuxctl.NAME_NEW_RE.fullmatch(body.name):
             raise HTTPException(400, "Name: a-z, 0-9, - or _, up to 24 chars.")
         try:
-            choice = (body.model if body.model not in (None, 'default') else models.LATEST['sonnet']) if body.start_claude else body.model
+            choice = (body.model if body.model not in (None, 'default') else models.DEFAULT) if body.start_claude else body.model
             model = await asyncio.to_thread(models.validate, choice)
             info = await fsroots.ahome_path(body.path)
             if not info["exists"]:
@@ -210,18 +210,25 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 raise HTTPException(400, "Model and continue need Claude Code")
             command = [config.CLAUDE_BIN]
             sid = None
-            if model is not None:
-                command.extend(["--model", model])
+            effort = models.fit_effort(model, models.DEFAULT_EFFORT) if model is not None else None
             if body.continue_chat:
                 own = [i for i in await asyncio.to_thread(history.items) if i['cwd'] and Path(i['cwd']).resolve() == cwd]
                 if not own:
                     raise HTTPException(404, "no own chat in this folder")
                 sid = own[0]['id']
+                remembered = await asyncio.to_thread(chat_models.snapshot, sid, await asyncio.to_thread(chat_lifecycle.load))
+                if remembered.get('effort'):
+                    effort = models.fit_effort(model, remembered['effort'])
+            if model is not None:
+                command.extend(["--model", model])
+            if effort is not None:
+                command.extend(["--effort", effort])
+            if body.continue_chat:
                 command.extend(["--resume", sid])
             elif body.start_claude:
                 sid = str(uuid.uuid4())
                 command.extend(["--session-id", sid])
-            await tmuxctl.create(body.name, str(cwd), body.start_claude, command=command, tag=sid, model=model)
+            await tmuxctl.create(body.name, str(cwd), body.start_claude, command=command, tag=sid, model=model, effort=effort)
         except pcguard.PcError as e:
             raise _fs(e)
         except tmuxctl.TmuxError as e:
@@ -235,9 +242,12 @@ def build_router(history: HistoryIndex) -> APIRouter:
         if body.confirm != name:
             raise HTTPException(400, "confirm mismatch")
         try:
+            sid = await tmuxctl.option(name, "@resume_sid")
             await tmuxctl.kill(name)
         except tmuxctl.TmuxError as e:
             raise _tm(e)
+        if sid and temporary.is_temporary(sid):
+            await asyncio.to_thread(temporary.purge_safely, config.HISTORY_DIR, sid)
         return {"ok": True}
 
     @r.post("/api/sessions/{name}/interrupt")
@@ -310,6 +320,15 @@ def build_router(history: HistoryIndex) -> APIRouter:
     @r.get("/api/usage")
     async def usage_limits(refresh: bool = False):
         return await usage.get(refresh)
+
+    @r.get("/api/usage/stats")
+    async def usage_statistics():
+        limits = await usage.get(False)
+        return await asyncio.to_thread(usage_stats.stats, limits)
+
+    @r.get("/api/usage/series")
+    async def usage_series():
+        return await asyncio.to_thread(usage_stats.series_snapshot)
 
     @r.post("/api/sessions/{name}/compact")
     async def compact(name: str, body: CompactIn):

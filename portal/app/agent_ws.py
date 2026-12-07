@@ -9,7 +9,7 @@ import json
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from . import agentctl, chat_runtime, config, identity
+from . import agentctl, chat_namer, chat_runtime, config, identity
 from .errors import TmuxError
 
 MAX_MESSAGE = 16372
@@ -88,6 +88,7 @@ async def bridge(ws: WebSocket, name: str) -> None:
                     continue
                 try:
                     await chat.say(identity.neutralize(body.replace("\r\n", "\n").replace("\r", "\n")))
+                    await chat_namer.on_message(chat.meta.get("sid") or chat.session_id, body, chat.name)
                 except TmuxError as error:
                     await ws.send_json({"v": 1, "type": "code_events", "events": [{"type": "agent_error", "sid": chat.session_id, "detail": error.detail}]})
 

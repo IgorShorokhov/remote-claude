@@ -19,9 +19,13 @@
     return node;
   }
   // A node whose text may carry inline Markdown. The text is cut first, so the cap holds for the Markdown source too.
+  function cut(value, max) {
+    var text = String(value);
+    return text.length > max ? text.slice(0, max - 1).replace(/\s+$/, "") + "\u2026" : text;
+  }
   function rich(tag, cls, text, max) {
     var node = el(tag, cls ? { class: cls } : {});
-    text = String(text == null ? "" : text).slice(0, max || 200);
+    text = cut(text == null ? "" : text, max || 200);
     if (P.CodeMarkdown && P.CodeMarkdown.inline) P.CodeMarkdown.inline(node, text); else node.textContent = text;
     return node;
   }
@@ -227,8 +231,8 @@
       list.appendChild(el("li", { class: "md-tl-item" }, [
         el("span", { class: "md-tl-n", text: String(index + 1) }),
         el("div", { class: "md-tl-body" }, [
-          rich("div", "md-tl-title", cells[0], 120),
-          cells[1] ? rich("div", "md-tl-desc", cells[1], 200) : null
+          rich("div", "md-tl-title", cells[0], 240),
+          cells[1] ? rich("div", "md-tl-desc", cells[1], 600) : null
         ])
       ]));
     });
@@ -242,8 +246,8 @@
     rows.forEach(function (row, index) {
       var mark = tagged(row), cells = parts(mark.text), tone = mark.tone || TONES[index % 4];
       grid.appendChild(el("div", { class: "md-tile tone-" + tone }, [
-        rich("div", "md-tile-title fg-" + tone, cells[0], 80),
-        cells[1] ? rich("div", "md-tile-desc", cells[1], 200) : null
+        rich("div", "md-tile-title fg-" + tone, cells[0], 160),
+        cells[1] ? rich("div", "md-tile-desc", cells[1], 600) : null
       ]));
     });
     return section("md-tilesbox", info, "", [grid]);

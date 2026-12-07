@@ -22,9 +22,15 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import api_agent_run, api_agent_tools, config, decision, identity, outbox, personal, uploads, users
-from .backup_agent import model_label, provider_ask, provider_config, provider_status, provider_stream, transport_key, vendor
+from . import api_agent_run, api_agent_tools, config, decision, identity, outbox, personal, provider_store, uploads, users
 from .transcript import status as transcript_status
+
+DEFAULT_PROVIDER_URL = 'https://rustvy.com/v1'
+DEFAULT_PROVIDER_NAME = 'rustvy'
+vendor = provider_store.vendor
+model_label = provider_store.model_label
+validate_base_url = provider_store.validate_base_url
+write_private = provider_store.write_private
 
 AUTO = 'auto'
 # The levels the request builder forwards to the provider (api_agent_run); a level outside this list would be dropped silently.
@@ -32,7 +38,7 @@ EFFORTS = api_agent_run.EFFORTS
 PAGE_ITEMS = 200
 UPLOAD_MAX = 250 * 1024 * 1024
 ATTACHMENTS = 'attachments'
-SHOWN_KINDS = ('user', 'assistant', 'thinking', 'tool', 'tool_result', 'interrupted')
+SHOWN_KINDS = provider_store.CLASSIC_SHOWN_KINDS
 DEFAULT_TITLES = ('New chat', 'New Rustvy chat')
 
 # The families this section offers, newest first, with the kind of request each one is for. A family the provider does not
@@ -96,11 +102,48 @@ def chat_dir(sid):
 
 
 def state_dir():
-    """Rustvy's own state folder. It used to live inside the API Agent's state, which mixed one section's databases with another
-    section's key file; a section that every account gets should not depend on the API Agent existing."""
     path = Path(os.environ.get('PORTAL_RUSTVY_STATE', str(config.HOME / '.local/state/agent-portal/rustvy')))
-    folder(path)
-    return path
+    return provider_store.safe_state_dir(path, 'Rustvy local storage is unavailable')
+
+
+def key_path():
+    return Path(os.environ.get('PORTAL_RUSTVY_KEY_FILE', str(state_dir() / 'rustvy.key')))
+
+
+def provider_path():
+    return state_dir() / 'provider.json'
+
+
+def transport_key():
+    return provider_store.read_key_file(key_path(), 'The Rustvy key is unavailable')
+
+
+def transport_client():
+    return httpx.Client(timeout=300, trust_env=False, follow_redirects=False)
+
+
+def provider_config():
+    return provider_store.read_provider_file(
+        provider_path(), DEFAULT_PROVIDER_URL, DEFAULT_PROVIDER_NAME, 'The Rustvy provider settings are unavailable'
+    )
+
+
+def write_provider(base_url):
+    return provider_store.format_provider(base_url, DEFAULT_PROVIDER_URL, DEFAULT_PROVIDER_NAME)
+
+
+def provider_status():
+    return provider_store.status_snapshot(key_path(), transport_key, provider_config())
+
+
+@contextlib.contextmanager
+def provider_stream(payload):
+    with provider_store.stream_chat(transport_client, provider_config()['base_url'], transport_key(), payload) as response:
+        yield response
+
+
+def provider_ask(payload):
+    return provider_store.ask_chat(transport_client, provider_config()['base_url'], transport_key(), payload)
 
 
 def db_path():
@@ -177,32 +220,7 @@ def rows_of(db, sid):
     return out
 
 
-def page_items(rows, busy):
-    """Items in the shape Code Web's transcript uses, so the same dialogue draws both."""
-    items = []
-    for r in rows:
-        if r['kind'] not in SHOWN_KINDS:
-            continue
-        extra = r['extra']
-        item = {'id': str(r['n']), 'kind': r['kind'], 'text': r['text'], 'ts': r['ts']}
-        if r['client_id']:
-            item['client_id'] = r['client_id']
-        if r['kind'] == 'assistant':
-            item['final'] = bool(extra.get('final', 'step' not in extra))
-        elif r['kind'] == 'tool':
-            item.update({'id': extra.get('id') or item['id'], 'name': extra.get('name') or 'tool',
-                         'args': extra.get('args') if 'args' in extra else r['text']})
-            item.pop('text')
-        elif r['kind'] == 'tool_result':
-            item.update({'tool_id': extra.get('tool_id', ''), 'error': bool(extra.get('error'))})
-        elif r['kind'] in ('turn_error', 'turn_unanswered') and extra.get('reason'):
-            item['reason'] = str(extra['reason'])[:600]
-        items.append(item)
-    if not busy:
-        last_user = max((i for i, it in enumerate(items) if it['kind'] == 'user'), default=None)
-        if last_user is not None and not any(it['kind'] == 'interrupted' or it.get('final') for it in items[last_user:]):
-            items.append({'id': 'cut', 'kind': 'interrupted', 'ts': items[-1]['ts']})
-    return items
+page_items = provider_store.classic_page_items
 
 
 def run_key(sid):
@@ -214,11 +232,25 @@ def running(sid):
     return api_agent_run.running(run_key(sid))
 
 
+UNANSWERED = ('The provider did not return its model list, so the choice cannot be checked. '
+              'Its key may be refused or it may be down; try again shortly.')
+
+
+def require_listed(model: str) -> None:
+    """The model must be one the provider lists. An empty list means the provider did not answer (refused key, outage), which is
+    not the same as the model being missing, so it gets its own answer rather than "does not list this model"."""
+    rows = available()
+    if not rows:
+        raise HTTPException(503, UNANSWERED)
+    if model not in [row['id'] for row in rows]:
+        raise HTTPException(422, 'The provider does not list this model')
+
+
 def available():
     """Every model the provider lists, with the reasoning levels that model actually accepts. One web request a minute at most.
 
     The provider's own `reasoning_levels` field is the source of truth when it is there: a model without `medium` must not be
-    offered `medium`, because the request builder would forward a level the model refuses. Since 20 November 2026 rustvy.xyz
+    offered `medium`, because the request builder would forward a level the model refuses. Since 20 November 2026 rustvy.com
     sends no such field at all — every model came back with an empty list and the effort menu disappeared for all of them,
     although the provider accepted every level for every model when asked. So a model that names no levels is read as
     "this list does not say", and offers every level; only a model that states a list gets exactly that list.
@@ -323,7 +355,7 @@ def choose(text):
         ranked = sorted((row for row in available() if row['efforts']), key=lambda r: (-len(r['efforts']), r['id']))
         model = ranked[0]['id'] if ranked else None
     if not model:
-        raise HTTPException(503, 'The provider lists no model at all; check the key in API Agent')
+        raise HTTPException(503, 'The provider lists no model at all; check the Rustvy key')
     return {'model': model, 'effort': fit_effort(model, effort), 'source': source}
 
 
@@ -397,12 +429,35 @@ def build_router():
     router = APIRouter(prefix='/api/rustvy')
 
     @router.get('/status')
-    def status():
+    def status(request: Request):
         state = provider_status()
         rows = available() if state['ready'] else []
-        return {'ready': state['ready'] and bool(rows), 'provider': state['provider'], 'key_status': state['key_status'],
-                'models': rows, 'efforts': list(EFFORTS), 'auto': decision.available(),
-                'key_note': 'The key belongs to API Agent and changes only there'}
+        can_configure = request.scope.get('portal', {}).get('role') == 'admin'
+        return {'ready': state['ready'] and bool(rows), 'provider': state['provider'],
+                'provider_status': state.get('provider_status', ''), 'key_status': state['key_status'],
+                'can_configure': can_configure, 'models': rows, 'efforts': list(EFFORTS), 'auto': decision.available(),
+                'key_note': 'Only the owner can set or change the Rustvy key'}
+
+    @router.post('/config')
+    async def configure(request: Request):
+        if request.scope.get('portal', {}).get('role') != 'admin':
+            raise HTTPException(403, 'Only the owner can configure Rustvy')
+        from . import rustvy_config
+        try:
+            key, replace, base_url = provider_store.parse_config_payload(await request.body())
+        except (ValueError, UnicodeError):
+            raise HTTPException(422, 'Invalid configuration format') from None
+        try:
+            rustvy_config.install(__import__('io').StringIO(key), replace=replace, base_url=base_url)
+        except ValueError as error:
+            if 'подтверждения replace' in str(error):
+                raise HTTPException(409, 'A key or provider is already set; tick Replace to change it') from None
+            raise HTTPException(409, 'Another key is already set; overwriting is not allowed') from None
+        except OSError:
+            raise HTTPException(503, 'Configuration storage unavailable') from None
+        with _catalog_lock:
+            _catalog.update({'at': 0.0, 'rows': []})
+        return {'ok': True}
 
     @router.get('/models')
     def model_list():
@@ -451,8 +506,7 @@ def build_router():
             with database() as db:
                 db.execute('UPDATE chats SET model=?,effort=?,chosen=0 WHERE id=?', ('', body.effort, sid))
             return {'id': sid, 'model': '', 'effort': body.effort, 'chosen': 0}
-        if body.model not in [row['id'] for row in available()]:
-            raise HTTPException(422, 'The provider does not list this model')
+        require_listed(body.model)
         # The chat keeps the level the model accepts, so the button never shows a level that would be dropped on the way out.
         effort = fit_effort(body.model, body.effort) or 'medium'
         with database() as db:
@@ -465,18 +519,9 @@ def build_router():
             rows = rows_of(db, sid)
         busy = running(sid)
         items = page_items(rows, busy)
-        total = len(items)
-        if before is not None:
-            end = max(0, min(before, total))
-            start = max(0, end - PAGE_ITEMS)
-        elif after is not None:
-            start = min(max(0, after), total)
-            end = total
-        else:
-            start = max(0, total - PAGE_ITEMS)
-            end = total
+        visible, start, total = provider_store.classic_slice_transcript(items, after, before, PAGE_ITEMS)
         return {'session_id': sid, 'bound': True, 'file': True, 'size': total, 'next': total, 'start': start,
-                'items': items[start:end], 'status': transcript_status(items) if busy else 'idle'}
+                'items': visible, 'status': transcript_status(items) if busy else 'idle'}
 
     @router.get('/chats/{sid}/transcript')
     def chat_transcript(sid: str, after: int | None = None, before: int | None = None, tail: int = 0, state: str = ''):
@@ -524,8 +569,8 @@ def build_router():
         with database() as db:
             saved = get_chat(db, sid)
         mode = body.model or AUTO
-        if mode != AUTO and mode not in [row['id'] for row in available()]:
-            raise HTTPException(422, 'The provider does not list this model')
+        if mode != AUTO:
+            require_listed(mode)
         match = re.search(r'\n\n<portal-message-id>([0-9a-f-]{36})</portal-message-id>$', body.text)
         text = body.text[:match.start()] if match else body.text
         client_id = match[1] if match else None
@@ -583,6 +628,42 @@ def build_router():
         with database() as db:
             get_chat(db, sid)
         return {'stopped': api_agent_run.stop(run_key(sid))}
+
+    @router.post('/chats/{sid}/compact')
+    def compact(sid: str, parsed: provider_store.CompactInput):
+        if parsed.confirm != sid or not parsed.confirm_idle:
+            raise HTTPException(400, 'Confirm the chat is idle')
+        if running(sid):
+            raise HTTPException(409, 'Stop the task before compacting')
+        if not provider_status()['ready']:
+            raise HTTPException(503, 'provider not connected · no key set')
+        with database() as db:
+            chat = get_chat(db, sid)
+            rows = rows_of(db, sid)
+        if not api_agent_run.history(rows):
+            raise HTTPException(409, 'Nothing to compact yet')
+        model = chat['model'] if chat['chosen'] and chat['model'] else (available()[0]['id'] if available() else '')
+        if not model:
+            raise HTTPException(503, UNANSWERED)
+        effort = fit_effort(model, chat['effort'] or 'medium')
+        secret = transport_key()
+        account_token = users.current.get()
+
+        def save(kind, text_, extra):
+            token = users.current.set(account_token)
+            try:
+                with database() as db:
+                    event(db, sid, kind, text_.replace(secret, '[provider key hidden]'),
+                          extra=json.loads(json.dumps(extra or {}).replace(secret, '[provider key hidden]')) or None)
+            finally:
+                users.current.reset(token)
+
+        if api_agent_run.compact(
+            run_key(sid), model, effort, rows, provider_store.clean_instructions(parsed.instructions),
+            save, provider_ask, scrub=lambda s: s.replace(secret, '[provider key hidden]')
+        ) is None:
+            raise HTTPException(409, 'This chat is already working')
+        return {'started': True}
 
     @router.get('/chats/{sid}/outbox')
     def outbox_list(sid: str):

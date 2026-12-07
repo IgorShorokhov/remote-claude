@@ -257,7 +257,7 @@
       });
       view = el('div', { class: 'prompt-file skill-view', hidden: 'hidden' }, [
         el('div', { class: 'skill-head' }, [heading, status]), about, problem, actions, chips, el('div', { class: 'skill-document' }, [editor]),
-        el('p', { class: 'skill-hint', text: 'Shared by every account. Changes reach new chats and API Agent at once; a running Code Web chat keeps the skills it started with.' })
+        el('p', { class: 'skill-hint', text: 'Shared by every account. Changes reach new chats and API Agent at once; a running Claude Code chat keeps the skills it started with.' })
       ]);
       empty = el('div', { class: 'prompt-empty' }, [el('p', { text: 'Skills are ready instructions Claude loads for a kind of task. They are the same for every account.' })]);
       section.append(side, error, empty, view);

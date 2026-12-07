@@ -28,6 +28,15 @@ QUEUE = 65536
 ENV_KEYS = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 
 
+_alive = set()  # the event loop keeps only a weak reference to a task: hold each one until it ends
+
+
+def keep(task):
+    _alive.add(task)
+    task.add_done_callback(_alive.discard)
+    return task
+
+
 class Proc:
     def __init__(self, name, argv, cwd, meta):
         self.name = name
@@ -123,7 +132,7 @@ class Host:
             pass
         server = await asyncio.start_unix_server(self.client, path=path, limit=LINE_LIMIT)
         os.chmod(path, 0o600)
-        asyncio.create_task(self.sweep())
+        keep(asyncio.create_task(self.sweep()))
         return server
 
     async def sweep(self):
@@ -215,7 +224,7 @@ class Host:
             proc.meta.update(meta)
             return {"ok": True}
         if op == "kill":
-            asyncio.create_task(self.stop(proc))
+            keep(asyncio.create_task(self.stop(proc)))
             return {"ok": True}
         if op == "forget":
             if proc.code is None:
@@ -242,9 +251,9 @@ class Host:
             *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             limit=LINE_LIMIT, start_new_session=True)
         self.procs[name] = proc
-        asyncio.create_task(self.read(proc, proc.proc.stdout, "out"))
-        asyncio.create_task(self.read(proc, proc.proc.stderr, "err"))
-        asyncio.create_task(self.wait(proc))
+        keep(asyncio.create_task(self.read(proc, proc.proc.stdout, "out")))
+        keep(asyncio.create_task(self.read(proc, proc.proc.stderr, "err")))
+        keep(asyncio.create_task(self.wait(proc)))
         return {"ok": True, "pid": proc.proc.pid}
 
     async def read(self, proc, stream, d):

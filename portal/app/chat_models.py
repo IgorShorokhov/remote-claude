@@ -44,7 +44,7 @@ def read_tail(uid, path, modified, size):
                 stamp = datetime.datetime.fromisoformat(row.get('timestamp', '')).timestamp()
             except (ValueError, TypeError):
                 stamp = 0
-            return {'model': models.canonical(model), 'model_saved_at': stamp, 'model_source': 'last_reply'}
+            return {'model': models.canonical(models.observed(model)), 'model_saved_at': stamp, 'model_source': 'last_reply'}
     except OSError:
         pass
     return {}
@@ -74,8 +74,10 @@ def snapshot(sid, records):
     if actual.get('model_saved_at', 0) > stamp:
         if saved.get('model') == models.OPUSPLAN and models.runs_under_opusplan(actual.get('model')):
             return saved
-        return {**actual, 'effort': effort if actual.get('model') == saved.get('model') else None,
-                **{key: saved[key] for key in ('effort_model', 'effort_source', 'effort_saved_at', 'auto') if key in saved}}
+        kept = {key: saved[key] for key in ('effort_source', 'effort_saved_at', 'auto') if key in saved}
+        if effort is None:
+            return {**actual, **kept}
+        return {**actual, 'effort': effort, 'effort_model': actual.get('model'), **kept}
     return saved
 
 

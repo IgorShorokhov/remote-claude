@@ -1,3 +1,5 @@
 kit.conf
+deploy/.env
+education/
 __pycache__/
 *.pyc

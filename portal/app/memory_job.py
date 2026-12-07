@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import config, ownership, personal, transcript, usage, users
+from . import config, ownership, personal, transcript, usage, usage_stats, users
 from .history import HistoryIndex, SERVICE_FOLDER
 
 log = logging.getLogger(__name__)
@@ -168,42 +168,43 @@ def parse_reply(text: str, current: str) -> str | None:
     return body
 
 
-async def _screen() -> str:
-    _, out = await usage._tmux("capture-pane", "-p", "-t", f"={SESSION}:")
+async def _screen(session: str = SESSION) -> str:
+    _, out = await usage._tmux("capture-pane", "-p", "-t", f"={session}:")
     return out
 
 
-async def _wait_ready() -> None:
+async def _wait_ready(session: str = SESSION) -> None:
     for _ in range(80):
         await asyncio.sleep(.5)
-        screen = await _screen()
+        screen = await _screen(session)
         if "trust this folder" in screen:
             # The service folder is ours and the session has no tools. The first choice on this screen is "No, exit".
-            await usage._tmux("send-keys", "-t", f"={SESSION}:", "Down")
+            await usage._tmux("send-keys", "-t", f"={session}:", "Down")
             await asyncio.sleep(.4)
-            await usage._tmux("send-keys", "-t", f"={SESSION}:", "Enter")
+            await usage._tmux("send-keys", "-t", f"={session}:", "Enter")
         elif re.search(r"^❯", screen, re.M):
             return
     raise ValueError("Claude did not start")
 
 
-async def ask(prompt: str) -> str:
-    folder = workdir()
+async def ask(prompt: str, session: str = SESSION, folder: Path | None = None, suffix: str = SERVICE_FOLDER) -> str:
+    """One answer from a Haiku service session. The memory job and the chat namer differ only in session, folder and history suffix."""
+    folder = folder or workdir()
     sid = str(uuid.uuid4())
     prompt_file = folder / "prompt.md"
     prompt_file.touch(mode=0o600)
     prompt_file.write_text(prompt)
-    await usage._tmux("kill-session", "-t", f"={SESSION}")
-    rc, _ = await usage._tmux("new-session", "-d", "-s", SESSION, "-x", "120", "-y", "50", "-c", str(folder), "--", usage.claude_bin(),
+    await usage._tmux("kill-session", "-t", f"={session}")
+    rc, _ = await usage._tmux("new-session", "-d", "-s", session, "-x", "120", "-y", "50", "-c", str(folder), "--", usage.claude_bin(),
                               "--safe-mode", "--model", MODEL, "--session-id", sid, "--tools", "",
                               "--system-prompt-file", str(prompt_file), "--system-prompt-snapshot", "off")
     if rc:
         raise ValueError("Could not start the service session")
     try:
-        await _wait_ready()
-        await usage._tmux("send-keys", "-t", f"={SESSION}:", "-l", ASK)
+        await _wait_ready(session)
+        await usage._tmux("send-keys", "-t", f"={session}:", "-l", ASK)
         await asyncio.sleep(.6)
-        await usage._tmux("send-keys", "-t", f"={SESSION}:", "Enter")
+        await usage._tmux("send-keys", "-t", f"={session}:", "Enter")
         for _ in range(REPLY_SECONDS // 2):
             await asyncio.sleep(2)
             path = await asyncio.to_thread(transcript.locate, config.HISTORY_DIR, sid)
@@ -215,10 +216,12 @@ async def ask(prompt: str) -> str:
                 return final[-1]
         raise ValueError("Claude did not answer in time")
     finally:
-        await usage._tmux("kill-session", "-t", f"={SESSION}")
+        await usage._tmux("kill-session", "-t", f"={session}")
         await asyncio.sleep(1)
         prompt_file.unlink(missing_ok=True)
-        for leftover in config.HISTORY_DIR.glob(f"*{SERVICE_FOLDER}/*.jsonl"):
+        leftovers = list(config.HISTORY_DIR.glob(f"*{suffix}/*.jsonl"))
+        await asyncio.to_thread(usage_stats.record_general, leftovers)
+        for leftover in leftovers:
             leftover.unlink(missing_ok=True)
 
 

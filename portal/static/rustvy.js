@@ -7,7 +7,7 @@
   // Every model the provider lists, and the levels each one accepts (its own reasoning_levels field).
   var catalogModels = [];
 
-  var engine = 'rustvy';
+  var engine = 'rustvy-opencode';
   function api(method, path, body) { return P.api(method, '/api/' + engine + path, body); }
   function isOpencode() { return engine === 'rustvy-opencode'; }
   function status(text) { statusText = text || ''; if (ui.status) ui.status.textContent = statusText; }
@@ -46,6 +46,8 @@
     dialogue.select(chat.id, true, chat.id);
     dialogue.connection(ready);
     ui.section.classList.remove('side-open');
+    if (ui.compactBtn) ui.compactBtn.disabled = !ready || !!chat.running;
+    if (ui.controlResult) ui.controlResult.textContent = '';
     markActive();
     watch(chat.id);
   }
@@ -129,6 +131,7 @@
         // terminal text and only turns into Markdown, tables and visual blocks once it is saved — the whole answer long.
         if (live.running && live.text) dialogue.event({ type: 'terminal_preview', source: 'agent', sid: sid, turn_id: live.turn_id, stream_id: 's' + live.step, part_id: 0, text: live.text });
         ui.section.classList.toggle('agent-running', !!live.running);
+        if (ui.compactBtn) ui.compactBtn.disabled = !current || !ready || !!live.running;
         var row = chats.find(function (c) { return c.id === sid; });
         if (row && !!row.running !== !!live.running) { refresh(); }
         // Auto is chosen at the first message, on the server: when the chat's model changes under us, the button and the effort
@@ -375,16 +378,75 @@
       var add = el('button', { type: 'button', class: 'btn primary chat-new', text: 'New chat', disabled: 'disabled' });
       add.addEventListener('click', create);
       createDialog = createOpencodeDialog;
-      ui.title = el('strong', { class: 'term-title', text: 'Rustvy · Classic' });
+      ui.title = el('strong', { class: 'term-title', text: 'Rustvy · OpenCode' });
       ui.path = el('span', { class: 'dialogue-path muted small', title: 'Working folder' });
       ui.status = el('span', { class: 'muted small backup-status', role: 'status' });
       ui.model = el('select', { class: 'active-model', 'aria-label': 'Model' });
       ui.effort = el('select', { class: 'active-effort', 'aria-label': 'Effort' });
       ui.modelStatus = el('span', { class: 'model-status muted small' });
-      ui.effortNote = el('span', { class: 'effort-note muted small', text: 'Auto picks the model once, from the first message. Every model the provider lists is here, with the effort levels it accepts.' });
+      ui.effortNote = el('span', { class: 'effort-note muted small', text: 'New chats: Kimi K3.1 Pro at Max effort. Auto and the other provider models remain available.' });
 
-      var settingsBtn = el('button', { type: 'button', class: 'btn backup-settings-btn', text: 'Model', title: 'Model and effort for new chats' });
-      settingsBtn.hidden = true;
+      var configKey = el('input', {
+        type: 'password',
+        class: 'backup-config-key',
+        placeholder: 'Rustvy API key',
+        autocomplete: 'off',
+        spellcheck: 'false',
+        'aria-label': 'Rustvy API key'
+      });
+      var configBase = el('input', {
+        type: 'url',
+        class: 'backup-config-base',
+        placeholder: 'Provider base URL, https://… (empty = keep current)',
+        autocomplete: 'off',
+        spellcheck: 'false',
+        'aria-label': 'Rustvy provider base URL'
+      });
+      var providerConfigured = false, canConfigure = false;
+      var keyLine = el('span', { class: 'muted small backup-config-keyline', text: 'Key: no key set' });
+      var configSave = el('button', { type: 'button', class: 'btn backup-config-save', text: 'Save key' });
+      var configBox = el('div', { class: 'backup-config-bar', role: 'region', 'aria-label': 'Rustvy provider settings', hidden: 'hidden' }, [
+        el('div', { class: 'backup-config-section' }, [
+          el('strong', { class: 'small', text: 'Rustvy provider' }),
+          keyLine,
+          configKey,
+          configBase,
+          configSave
+        ])
+      ]);
+      var settingsBtn = el('button', { type: 'button', class: 'btn backup-settings-btn', text: 'Provider settings', title: 'API key and provider settings', hidden: 'hidden' });
+      settingsBtn.addEventListener('click', function () {
+        if (!canConfigure) return;
+        configBox.hidden = !configBox.hidden;
+        if (!configBox.hidden) configKey.focus();
+      });
+      function saveConfig() {
+        var key = configKey.value ? configKey.value.trim() : '';
+        if (!key) { status('Enter the Rustvy API key before saving'); return; }
+        configSave.disabled = true;
+        status('Saving the key…');
+        var base = configBase.value ? configBase.value.trim() : '';
+        var body = { api_key: key, replace: providerConfigured };
+        if (base) body.base_url = base;
+        P.api('POST', '/api/rustvy/config', body).then(function () {
+          configKey.value = '';
+          configBase.value = '';
+          configSave.disabled = false;
+          configBox.hidden = true;
+          status('Key saved');
+          return loadStatusAndModels();
+        }).catch(function (e) {
+          configKey.value = '';
+          configSave.disabled = false;
+          var msg = (e && e.message) ? String(e.message) : 'Could not save the configuration';
+          if (msg.indexOf(key) >= 0) msg = 'Could not save the configuration';
+          status(msg);
+        });
+      }
+      configSave.addEventListener('click', saveConfig);
+      configKey.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') { ev.preventDefault(); saveConfig(); }
+      });
 
       function saveModel() {
         if (!current) return;
@@ -460,26 +522,35 @@
       var bar = el('div', { class: 'model-bar' }, [ui.modelToggle, ui.modelPanel]);
       showModel();
       ui.engine = el('select', { class: 'chat-engine', 'aria-label': 'Engine' }, [
-        el('option', { value: 'rustvy', text: 'Rustvy · Classic' }),
-        el('option', { value: 'rustvy-opencode', text: 'Rustvy · OpenCode' })
+        el('option', { value: 'rustvy-opencode', text: 'Rustvy · OpenCode' }),
+        el('option', { value: 'rustvy', text: 'Rustvy · Classic' })
       ]);
       ui.engine.value = engine;
       ui.engine.addEventListener('change', function () {
         if (ui.engine.value === engine) return;
         switchEngine(ui.engine.value);
       });
-      ui.engineNote = el('span', { class: 'engine-note muted small', text: 'Classic: the portal agent loop. OpenCode: OpenCode V2, compaction and resumable runs. Histories stay separate.' });
-      ui.modelPanel.replaceChildren(ui.engine, ui.engineNote, ui.model, ui.effort, ui.effortNote, ui.modelStatus);
-      ui.compact = el('button', { type: 'button', class: 'btn', text: 'Compact chat', title: 'OpenCode summarises older context and keeps recent messages', hidden: 'hidden' });
-      ui.compact.addEventListener('click', function () {
-        if (!current || !isOpencode()) return;
-        api('POST', '/chats/' + current.id + '/compact', { confirm: current.id, confirm_idle: true }).then(function () {
-          status('OpenCode is compacting this chat'); wakeWatch();
-        }).catch(function (e) { status(e.message); });
+      ui.engineNote = el('span', { class: 'engine-note muted small', text: 'OpenCode: OpenCode V2, compaction and resumable runs. Classic: the portal agent loop. Histories stay separate.' });
+      ui.controlResult = el('span', { class: 'model-status muted small', role: 'status' });
+      ui.compactBtn = el('button', { type: 'button', class: 'btn', text: 'Compact chat', title: 'Summarise the conversation so Rustvy pays more attention to new instructions', disabled: 'disabled' });
+      ui.compactBtn.addEventListener('click', function () {
+        if (!current || !ready || ui.compactBtn.disabled) return;
+        var sid = current.id;
+        P.ask('Compact this chat? Rustvy summarises the conversation and the old messages are hidden, so new instructions get more attention. Rustvy must be idle. Optionally say what the summary should keep:', { ok: 'Compact', value: '', max: 200 }).then(function (answer) {
+          if (answer === false || answer === null || answer === undefined) return;
+          var instructions = typeof answer === 'string' ? answer : '';
+          ui.controlResult.textContent = 'Compacting…';
+          api('POST', '/chats/' + sid + '/compact', { confirm: sid, confirm_idle: true, instructions: instructions }).then(function () {
+            ui.controlResult.textContent = 'Compaction started. The chat will show a note when it is done.';
+            wakeWatch();
+          }).catch(function (e) { ui.controlResult.textContent = 'Not compacted: ' + (e && e.message ? e.message : 'failed'); });
+        });
       });
+      ui.modelPanel.replaceChildren(ui.engine, ui.engineNote, ui.compactBtn, ui.model, ui.effort, ui.effortNote, ui.modelStatus, ui.controlResult, settingsBtn);
       section.appendChild(el('div', { class: 'code-main' }, [
         el('p', { class: 'code-primary-note muted small', text: 'Two engines through the API · open to every account · separate history per engine and account' }),
-        el('div', { class: 'term-head' }, [menu, ui.compact, ui.title, ui.path, ui.status]),
+        el('div', { class: 'term-head' }, [menu, ui.title, ui.path, ui.status]),
+        configBox,
         host
       ]));
 
@@ -487,13 +558,30 @@
         return api('GET', '/status').then(function (r) {
           add.disabled = !r.ready;
           ready = !!r.ready;
+          canConfigure = !!(r && r.can_configure);
+          providerConfigured = !!(r && r.key_status && r.key_status.indexOf('key set') === 0);
+          settingsBtn.hidden = !canConfigure;
+          keyLine.textContent = 'Key: ' + ((r && r.key_status) || 'no key set');
           if (!r.ready) {
+            if (ui.compactBtn) ui.compactBtn.disabled = true;
             ui.model.textContent = '';
             ui.model.disabled = true;
             dialogue.connection(false);
-            status(r.opencode === false ? 'OpenCode V2 is not running or is not ready' : 'Rustvy is not connected: set the provider key in API Agent');
+            if (!providerConfigured) {
+              configBox.hidden = !canConfigure;
+              status(canConfigure
+                ? (r.opencode === false ? 'Connect Rustvy: enter the API key below (OpenCode V2 is not ready yet)' : 'Connect Rustvy: enter the API key below')
+                : 'Rustvy is not connected: ask the owner to set the key');
+            } else if (r.opencode === false) {
+              configBox.hidden = true;
+              status('OpenCode V2 is not running or is not ready');
+            } else {
+              configBox.hidden = !canConfigure;
+              status(canConfigure ? 'Connect Rustvy: check the API key or provider URL below' : 'Rustvy is not connected: ask the owner to check the key');
+            }
             return refresh();
           }
+          configBox.hidden = true;
           return api('GET', '/models').then(function (catalog) {
             catalogModels = catalog.models || [];
             ui.model.textContent = '';
@@ -514,9 +602,10 @@
               });
               ui.model.appendChild(group);
             });
-            ui.providerText = (isOpencode() ? 'OpenCode ' + (r.version || 'V2') + ' · ' : 'Provider: ') + (r.provider || 'rustvy') + ' · ' + catalogModels.length + ' models · key set in API Agent';
+            ui.providerText = (isOpencode() ? 'OpenCode ' + (r.version || 'V2') + ' · ' : 'Provider: ') + (r.provider || 'rustvy') + ' · ' + catalogModels.length + ' models';
             ui.modelStatus.textContent = ui.providerText;
             ui.model.disabled = false;
+            if (ui.compactBtn) ui.compactBtn.disabled = !current;
             renderEfforts();
             dialogue.connection(true);
             showModel();
@@ -541,14 +630,15 @@
         add.disabled = true;
         ui.title.textContent = isOpencode() ? 'Rustvy · OpenCode' : 'Rustvy · Classic';
         ui.path.textContent = '';
-        ui.compact.hidden = !isOpencode();
         ui.effortNote.textContent = isOpencode()
-          ? 'New chats: Kimi K3.1 Pro Highspeed at Max effort. Auto and the other provider models remain available.'
+          ? 'New chats: Kimi K3.1 Pro at Max effort. Auto and the other provider models remain available.'
           : 'Auto picks the model once, from the first message. Every model the provider lists is here, with the effort levels it accepts.';
         ui.model.textContent = '';
         ui.model.disabled = true;
         ui.effort.textContent = '';
         ui.modelStatus.textContent = '';
+        if (ui.controlResult) ui.controlResult.textContent = '';
+        if (ui.compactBtn) ui.compactBtn.disabled = true;
         var oldDialogue = dialogue;
         oldDialogue.dispose();
         dialogue = makeDialogue();
@@ -573,7 +663,7 @@
           send: function (text) {
             if (!ready || !current || pending[current.id]) return false;
             var id = current.id, my = epoch, model = current.chosen ? current.model : 'auto';
-            if (isOpencode() && !current.chosen) model = 'kimi-k3.1-pro-highspeed';
+            if (isOpencode() && !current.chosen) model = 'kimi-k3.1-pro';
             var effort = ui.effort && ui.effort.value && ui.effort.value !== 'default' ? ui.effort.value : (current.effort || (isOpencode() ? 'max' : 'medium'));
             pending[id] = true;
             api('POST', '/chats/' + id + '/messages', { text: text, model: model, effort: effort }).then(function () {

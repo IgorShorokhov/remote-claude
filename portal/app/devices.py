@@ -51,6 +51,7 @@ def portal_origin(request: Request | None = None) -> str:
 
 
 EXTENSION_DEFAULT = re.compile(r'(\n\s*portal: )"https://[^"]*"')
+OLD_PORTALS_LIST = re.compile(r'const OLD_PORTAL_SUFFIXES = \[[^\]]*\];')
 
 
 def extension_zip(portal: str) -> bytes:
@@ -61,7 +62,12 @@ def extension_zip(portal: str) -> bytes:
         for item in source.infolist():
             data = source.read(item)
             if portal and item.filename.endswith("lib/store.js"):
-                data = EXTENSION_DEFAULT.sub(lambda m: m.group(1) + json.dumps(portal), data.decode("utf-8"), count=1).encode("utf-8")
+                text = data.decode("utf-8")
+                own = re.search(r'\n\s*portal: "(https://[^"]*)"', text)
+                text = EXTENSION_DEFAULT.sub(lambda m: m.group(1) + json.dumps(portal), text, count=1)
+                if not own or own[1] != portal:  # a friend's copy has no reason to react to the owner's retired private network
+                    text = OLD_PORTALS_LIST.sub("const OLD_PORTAL_SUFFIXES = [];", text, count=1)
+                data = text.encode("utf-8")
             dest.writestr(item, data)
     return out.getvalue()
 

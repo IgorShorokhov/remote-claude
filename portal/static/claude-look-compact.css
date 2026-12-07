@@ -187,3 +187,5 @@ html .mobile-text-panel:focus-within,html .mobile-text-field:focus,html .code .d
 .code .model-panel.viewport-menu .model-status,.code .model-panel.viewport-menu .effort-note{overflow-wrap:anywhere;max-width:100%}
 .code .model-panel .engine-note{display:block;font-size:11px;line-height:1.45;color:var(--muted)}
 html select option,html select optgroup{background:var(--card);color:var(--text)}
+
+.navigation #tabs .tab[hidden],#navigation-other[hidden]{display:none!important}

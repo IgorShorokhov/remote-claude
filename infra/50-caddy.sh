@@ -81,10 +81,23 @@ EOT
 }
 
 caddyfile() {
-  local out
+  local out ts_block=""
+  if [ -n "${TS_LISTEN:-}" ] && [ -n "${TS_AUTH:-}" ]; then
+    ts_block=$(cat <<'EOTS'
+http://:@TS_LISTEN@ {
+	bind 127.0.0.1
+@ACCESSLOG@
+	import portal_site {env.PORTAL_TS_HOST} @TS_AUTH@
+}
+EOTS
+)
+    ts_block=${ts_block//@TS_LISTEN@/$TS_LISTEN}
+    ts_block=${ts_block//@TS_AUTH@/$TS_AUTH}
+  fi
+
   out=$(cat <<'EOT' | sed -e "s|@LISTEN@|$LISTEN|g" -e "s|@AUTH@|$AUTH|g" -e "s|@ROLES@|$ROLES|g" \
       -e "s|@PORTAL@|$PORTAL|g" -e "s|@KASM_ADMIN@|$KASM_ADMIN|g" -e "s|@KASM_CHAT@|$KASM_CHAT|g" \
-      -e "s|@ADMIN@|$ADMIN|g"
+      -e "s|@ADMIN@|$ADMIN|g" -e "s|@EDUCATION@|${EDUCATION:-127.0.0.1:8091}|g"
 {
 	auto_https off
 	admin @ADMIN@
@@ -101,7 +114,7 @@ caddyfile() {
 				not header_regexp Sec-Fetch-Dest ^(iframe|empty|image|script|style|font|audio|video|worker|sharedworker|serviceworker|manifest|object|embed|track|xslt|report|paintworklet|audioworklet|fencedframe|frame)$
 			}
 			header @isframe Content-Type "text/html; charset=utf-8"
-			header @isframe Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self' vscode-webview: vscode-file: https://{env.PORTAL_HOST}"
+			header @isframe Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self' vscode-webview: vscode-file: https://{args[0]}"
 			respond @isframe "<!doctype html><meta charset=utf-8><body style=\"font-family:sans-serif;padding:1em\">Сессия входа истекла. Обновите страницу портала.<script>try{parent.postMessage({type:'portal-auth-expired'},'*')}catch(e){}</script>" 401
 			@isnav_safe {
 				not header_regexp Sec-Fetch-Dest ^(iframe|empty|image|script|style|font|audio|video|worker|sharedworker|serviceworker|manifest|object|embed|track|xslt|report|paintworklet|audioworklet|fencedframe|frame)$
@@ -118,17 +131,14 @@ caddyfile() {
 	@notview expression `!(path_regexp('^/api/chats/[^/]+/outbox/[^/]+$') && {http.request.uri.query.view} == '1')`
 	header @notview {
 		defer
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://{env.PORTAL_HOST}; frame-src 'self'; frame-ancestors 'self' vscode-webview: vscode-file:; object-src 'none'; base-uri 'none'"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-t3WeZ9yWu7eTPW2YlzW8RLKpokXlv2T+DmXtl+pUYD0='; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://{args[0]}; frame-src 'self'; frame-ancestors 'self' vscode-webview: vscode-file:; object-src 'none'; base-uri 'none'"
 	}
 	encode zstd gzip
 	request_header -Cookie
 	reverse_proxy @PORTAL@
 }
 
-http://:@LISTEN@ {
-	bind 127.0.0.1
-@ACCESSLOG@
-
+(portal_site) {
 	route {
 		request_header -Authorization
 		request_header -X-Forwarded-Email
@@ -144,6 +154,10 @@ http://:@LISTEN@ {
 		request_header -X-Auth-Request-Redirect
 		request_header -X-Portal-Role
 		request_header -X-Ext-Internal
+		request_header -X-Education-Internal
+		request_header -X-Education-Email
+		request_header -X-Education-Role
+		request_header -X-Education-Name
 
 		header {
 			defer
@@ -170,7 +184,7 @@ http://:@LISTEN@ {
 				defer
 				Content-Security-Policy "default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; form-action 'self' https://accounts.google.com; frame-ancestors 'none'; base-uri 'none'"
 			}
-			reverse_proxy @AUTH@ {
+			reverse_proxy {args[1]} {
 				header_up X-Real-IP {client_ip}
 				header_up X-Forwarded-Uri {uri}
 			}
@@ -178,7 +192,7 @@ http://:@LISTEN@ {
 
 		@ext_public path /ext/device /ext/poll /ext/ticket /ext/revoke /ext/enter /ext/bridge
 		handle @ext_public {
-			import portal_proxy
+			import portal_proxy {args[0]}
 		}
 
 		handle {
@@ -196,12 +210,12 @@ http://:@LISTEN@ {
 						}
 						@unauth status 401
 						handle_response @unauth {
-							import unauth_reply
+							import unauth_reply {args[0]}
 						}
 					}
 				}
 				route @oauth_cookie {
-					reverse_proxy @AUTH@ {
+					reverse_proxy {args[1]} {
 						method GET
 						rewrite /oauth2/auth
 						header_up X-Real-IP {client_ip}
@@ -213,7 +227,7 @@ http://:@LISTEN@ {
 						}
 						@unauth status 401
 						handle_response @unauth {
-							import unauth_reply
+							import unauth_reply {args[0]}
 						}
 					}
 				}
@@ -222,7 +236,7 @@ http://:@LISTEN@ {
 
 				@badorigin_mut {
 					not method GET HEAD
-					not header Origin https://{env.PORTAL_HOST}
+					not header Origin https://{args[0]}
 				}
 				handle @badorigin_mut {
 					respond "forbidden" 403
@@ -230,7 +244,7 @@ http://:@LISTEN@ {
 
 				@badorigin_ws {
 					header_regexp Upgrade (?i)websocket
-					not header Origin https://{env.PORTAL_HOST}
+					not header Origin https://{args[0]}
 				}
 				handle @badorigin_ws {
 					respond "forbidden" 403
@@ -238,7 +252,7 @@ http://:@LISTEN@ {
 
 				@badorigin_conn {
 					header_regexp Connection (?i)upgrade
-					not header Origin https://{env.PORTAL_HOST}
+					not header Origin https://{args[0]}
 				}
 				handle @badorigin_conn {
 					respond "forbidden" 403
@@ -248,6 +262,35 @@ http://:@LISTEN@ {
 
 				@role_any vars_regexp {portal_role} ^(admin|user)$
 				@role_admin vars {portal_role} admin
+
+				handle /education {
+					handle @role_any {
+						redir * /education/ 302
+					}
+					respond "forbidden" 403
+				}
+
+				handle_path /education/* {
+					handle @role_any {
+						forward_auth @PORTAL@ {
+							uri /api/access/gate/education
+							header_up -Upgrade
+							header_up -Connection
+							header_up -Cookie
+							header_up -Authorization
+							copy_headers X-Education-Email X-Education-Role X-Education-Name
+						}
+						request_header -Cookie
+						header {
+							defer
+							Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' https://fonts.gstatic.com data:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'self'; object-src 'self'; base-uri 'self'"
+						}
+						reverse_proxy @EDUCATION@ {
+							header_down -Server
+						}
+					}
+					respond "forbidden" 403
+				}
 
 				handle_path /desktop/chat/* {
 					handle @role_any {
@@ -263,7 +306,7 @@ http://:@LISTEN@ {
 						request_header -Cookie
 						header {
 							defer
-							Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' data: blob: wss://{env.PORTAL_HOST}; frame-ancestors 'self' https://{env.PORTAL_HOST}; object-src 'none'; base-uri 'none'"
+							Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' data: blob: wss://{args[0]}; frame-ancestors 'self' https://{args[0]}; object-src 'none'; base-uri 'none'"
 						}
 						reverse_proxy @KASM_CHAT@ {
 							header_down -WWW-Authenticate
@@ -284,7 +327,7 @@ http://:@LISTEN@ {
 						request_header -Cookie
 						header {
 							defer
-							Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' data: blob: wss://{env.PORTAL_HOST}; frame-ancestors 'self' https://{env.PORTAL_HOST}; object-src 'none'; base-uri 'none'"
+							Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' data: blob: wss://{args[0]}; frame-ancestors 'self' https://{args[0]}; object-src 'none'; base-uri 'none'"
 						}
 						reverse_proxy @KASM_ADMIN@ {
 							header_down -WWW-Authenticate
@@ -303,6 +346,7 @@ http://:@LISTEN@ {
 					vars_regexp {portal_role} ^(admin|user)$
 					path /
 					path /static/*
+					path /app /app/*
 				}
 				@portal_me {
 					vars_regexp {portal_role} ^(admin|user)$
@@ -317,7 +361,7 @@ http://:@LISTEN@ {
 					vars {portal_role} user
 					# Keep in step with security.allowed_roles: a section a user account gets in the portal needs its paths here too,
 					# or the tab shows up and every request behind it answers 403 before the portal sees it (test_caddy_user_paths.py).
-					path /api/models /api/usage /api/sessions /api/sessions/* /api/chats /api/chats/* /api/history /api/history/* /api/personal/* /api/prompts /api/prompts/* /api/speech /api/uploads /api/uploads/* /api/dirs /api/term/* /api/presence /api/devices /api/devices/* /api/skills /api/skills/* /api/rustvy /api/rustvy/* /api/rustvy-opencode /api/rustvy-opencode/* /api/vpn
+					path /api/models /api/usage /api/usage/stats /api/usage/series /api/sessions /api/sessions/* /api/chats /api/chats/* /api/history /api/history/* /api/personal/* /api/prompts /api/prompts/* /api/prefs /api/prefs/* /api/speech /api/uploads /api/uploads/* /api/dirs /api/term/* /api/presence /api/devices /api/devices/* /api/skills /api/skills/* /api/rustvy /api/rustvy/* /api/rustvy-opencode /api/rustvy-opencode/* /api/vpn
 				}
 
 				@portal_ext_sso {
@@ -326,19 +370,19 @@ http://:@LISTEN@ {
 				}
 
 				handle @portal_common {
-					import portal_proxy
+					import portal_proxy {args[0]}
 				}
 				handle @portal_ext_sso {
-					import portal_proxy
+					import portal_proxy {args[0]}
 				}
 				handle @portal_me {
-					import portal_proxy
+					import portal_proxy {args[0]}
 				}
 				handle @portal_admin {
-					import portal_proxy
+					import portal_proxy {args[0]}
 				}
 				handle @portal_user {
-					import portal_proxy
+					import portal_proxy {args[0]}
 				}
 
 				respond "forbidden" 403
@@ -346,8 +390,17 @@ http://:@LISTEN@ {
 		}
 	}
 }
+
+http://:@LISTEN@ {
+	bind 127.0.0.1
+@ACCESSLOG@
+	import portal_site {env.PORTAL_HOST} @AUTH@
+}
+
+@TS_SITE_BLOCK@
 EOT
 )
+  out=${out//@TS_SITE_BLOCK@/${ts_block:-}}
   out=${out//@ACCESSLOG@/${LOGBLOCK:-}}
   printf '%s\n' "$out"
 }
@@ -375,16 +428,37 @@ put() {
 }
 
 portal_host() {
-  local h
+  local h env_host=""
   if [ -n "${KIT_PORTAL_HOST:-}" ]; then
     [[ "$KIT_PORTAL_HOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo "KIT_PORTAL_HOST: неверное имя" >&2; return 1; }
     echo "$KIT_PORTAL_HOST"
     return
   fi
+  if [ -f /etc/agent-system/portal.env ]; then
+    env_host=$(grep -m1 '^PORTAL_HOST=' /etc/agent-system/portal.env | cut -d= -f2- | tr -d '[:space:]' || true)
+    if [ -n "$env_host" ]; then
+      echo "$env_host"
+      return
+    fi
+  fi
   h=$(tailscale status --json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')
   case "$h" in
     *.ts.net) echo "$h" ;;
     *) echo "нет имени *.ts.net у этого узла (MagicDNS выключен?)" >&2; return 1 ;;
+  esac
+}
+
+ts_portal_host() {
+  local h=""
+  command -v tailscale >/dev/null 2>&1 || return 0
+  h=$(tailscale status --json 2>/dev/null | python3 -I -c 'import json,sys
+try:
+ d=json.load(sys.stdin)
+ print((d.get("Self") or {}).get("DNSName","").rstrip("."))
+except Exception:
+ pass' || true)
+  case "$h" in
+    *.ts.net) echo "$h" ;;
   esac
 }
 
@@ -533,6 +607,17 @@ EOT
   done
   check 200 "user /" user GET /
   check 200 "user /static" user GET /static/app.js
+  # The React build lives under /app/ (index.html at the site root loads /app/assets/*): every file of it must reach the portal.
+  check 200 "user /app/" user GET /app/
+  check 200 "user /app/assets" user GET /app/assets/index-test.js
+  check 200 "user /app/manifest" user GET /app/manifest.webmanifest
+  check 200 "user /app/icon" user GET /app/claude.svg
+  check 200 "admin /app/assets" admin GET /app/assets/index-test.js
+  check 302 "без входа /app/" none GET /app/
+  check 302 "без входа /app/assets" none GET /app/assets/index-test.js
+  check 403 "без роли /app/assets" other GET /app/assets/index-test.js
+  check 403 "user /appx" user GET /appx
+  check 403 "user /app/../api/pc" user GET /app/../api/pc
   check 200 "user /api/me" user GET /api/me
   check 403 "user /api/me POST" user POST /api/me -H "Origin: $OK"
   check 403 "user /api/term" user GET /api/term
@@ -544,6 +629,9 @@ EOT
   check 403 "user /api/devicesx" user GET /api/devicesx
   # A section every account gets (decision 228: Skills, decision 231: Rustvy) must reach the portal; its own rules decide the rest.
   check 200 "user /api/skills" user GET /api/skills
+  check 200 "user /api/prefs/chats" user GET /api/prefs/chats
+  check 200 "user PUT /api/prefs/chats" user PUT /api/prefs/chats -H "Origin: $OK"
+  check 403 "user /api/prefsx" user GET /api/prefsx
   check 403 "user /api/skillsx" user GET /api/skillsx
   check 200 "user /api/rustvy/status" user GET /api/rustvy/status
   check 200 "user POST /api/rustvy/chats" user POST /api/rustvy/chats -H "Origin: $OK"
@@ -555,7 +643,7 @@ EOT
   check 403 "user POST /api/chats без Origin" user POST /api/chats
   check 403 "user /api/pc" user GET /api/pc
   check 403 "user /api/sync" user GET /api/sync
-  check 403 "user /api/vpn" user GET /api/vpn
+  check 200 "user /api/vpn" user GET /api/vpn
   check 403 "user /api/vpn POST" user POST /api/vpn/refresh -H "Origin: $OK"
   check 403 "user /api/backup" user GET /api/backup
   check 403 "user /api/backup/status" user GET /api/backup/status
@@ -731,6 +819,20 @@ EOT
   fi
 }
 
+render() {
+  local bind=${BIND:-127.0.0.1} out
+  out=$(LOGBLOCK= caddyfile)
+  out=${out//default_bind 127.0.0.1/default_bind $bind}
+  out=${out//bind 127.0.0.1$'\n'/bind $bind$'\n'}
+  out=${out//trusted_proxies static 127.0.0.1\/32 ::1\/128/trusted_proxies static ${TRUSTED:-127.0.0.1\/32 ::1\/128}}
+  printf '%s\n' "$out"
+}
+
+if [ "$MODE" = render ]; then
+  render
+  exit 0
+fi
+
 if [ "$MODE" = selftest ]; then
   selftest
   exit 0
@@ -770,6 +872,30 @@ else
   changed=1
   reload=1
 fi
+TS_HOST=$(ts_portal_host)
+if [ -n "$TS_HOST" ] && [ "$TS_HOST" = "$HOST" ]; then
+  TS_HOST=""
+fi
+
+set_portal_env() {
+  local k=$1 v=$2
+  if [ -f /etc/agent-system/portal.env ] && grep -q "^${k}=" /etc/agent-system/portal.env; then
+    if [ "$(grep "^${k}=" /etc/agent-system/portal.env)" != "${k}=${v}" ]; then
+      sed -i "s|^${k}=.*|${k}=${v}|" /etc/agent-system/portal.env
+      changed=1
+      restart=1
+    fi
+  else
+    echo "${k}=${v}" >> /etc/agent-system/portal.env
+    changed=1
+    restart=1
+  fi
+}
+
+if [ -n "$TS_HOST" ]; then
+  set_portal_env PORTAL_TS_HOST "$TS_HOST"
+  set_portal_env PORTAL_ALT_HOSTS "$TS_HOST"
+fi
 chmod 644 /etc/agent-system/portal.env
 
 if [ ! -s "$KEYRING" ]; then
@@ -807,7 +933,8 @@ LOGBLOCK=
 if [ ! -e "$ACCESSOFF" ]; then
   LOGBLOCK=$(logblock "$ACCESSLOG_FILE")
 fi
-LISTEN=8080 AUTH=127.0.0.1:4180 ROLES=/etc/caddy/roles.caddy PORTAL=unix//run/agent-portal/portal.sock \
+LISTEN=8080 AUTH=127.0.0.1:4180 TS_LISTEN=${TS_HOST:+8082} TS_AUTH=${TS_HOST:+127.0.0.1:4181} \
+  ROLES=/etc/caddy/roles.caddy PORTAL=unix//run/agent-portal/portal.sock \
   KASM_ADMIN=127.0.0.1:8444 KASM_CHAT=127.0.0.1:8445 ADMIN=unix//run/caddy/admin.sock caddyfile > "$CF"
 # Keep the working file: if the new one fails validation below, it is put back, so a later restart of Caddy still starts.
 [ -f /etc/caddy/Caddyfile ] && cp -p /etc/caddy/Caddyfile "$CD/Caddyfile.prev"
@@ -879,13 +1006,13 @@ CapabilityBoundingSet=
 IPAddressDeny=any
 IPAddressAllow=localhost
 EOT
-restart=$LASTPUT
+[ "$LASTPUT" = 1 ] && restart=1 || true
 
 if [ "$reload" = 1 ]; then
   systemctl daemon-reload
 fi
 
-if ! PORTAL_HOST=$HOST "$CADDY_BIN" validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$CD/validate.log" 2>&1; then
+if ! PORTAL_HOST=$HOST PORTAL_TS_HOST=${TS_HOST:-} "$CADDY_BIN" validate --config /etc/caddy/Caddyfile --adapter caddyfile >"$CD/validate.log" 2>&1; then
   tail -n 5 "$CD/validate.log" | cut -c1-200 >&2
   if [ -f "$CD/Caddyfile.prev" ]; then
     install -m 644 -o root -g root "$CD/Caddyfile.prev" /etc/caddy/Caddyfile

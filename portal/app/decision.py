@@ -1,10 +1,10 @@
 """Automatic model and effort for a new Code Web chat ("Auto").
 
 Google's Decision model (gemini-decision-1) writes no text: for typed questions about an input it returns probabilities.
-The first message of a new chat is the input, two multiple-choice questions ask which Claude model and which effort fit it,
-and the answer is stored once in the chat. Any failure falls back to Sonnet at medium effort, so sending a message waits
-for Google a few seconds at most. Every account's new chats are routed this way while a key is set; the help text of the
-model menu says that the first message goes to Google.
+It is asked only when the person picks Auto explicitly: the first message of such a chat is the input, one multiple-choice
+question asks which effort fits it, and the answer is stored once in the chat. The model is not asked: the owner sets it
+(Sonnet or Opus) in Settings. Any failure falls back to low effort, so sending a message waits for Google a few seconds at most. Without a choice a chat is not routed
+to Google at all; the help text of the model menu says that the first message goes to Google under Auto.
 """
 import logging
 import os
@@ -27,28 +27,18 @@ TEXT_LIMIT = 4000
 MIN_CONFIDENCE = 0.35
 TIMEOUT = httpx.Timeout(6.0, connect=3.0)
 FALLBACK_MODEL = 'sonnet'
-FALLBACK_EFFORT = 'medium'
+AUTO_MODELS = ('sonnet', 'opus')
+FALLBACK_EFFORT = 'low'
 KEY_RE = re.compile(r'[\x21-\x7e]{8,4096}')
 
-# Haiku cannot be trusted with pictures or documents: the request is refused in the choice and in pick() below.
-VISION_RE = re.compile(r'(?i)(картин|скриншот|фото|изображ|скан|распозна|ocr|pdf|screenshot|image|photo|picture|diagram|'
-                       r'\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|heif|svg|pdf)\b)')
-MODEL_OPTIONS = {
-    'haiku': 'A small, quick job: a short factual question, a one-line edit, a lookup, formatting, a simple shell command, casual conversation. '
-             'Never Haiku when the job needs seeing or reading an image, screenshot, photo, scan, diagram or PDF, or reading text from any picture: choose Sonnet or Opus for those.',
-    'sonnet': 'An everyday programming or study task of moderate size: writing or fixing a function or a script, explaining code or a concept, a typical edit in a few files, a document or a report.',
-    'opus': 'A hard task: large or multi-file changes, architecture or design decisions, difficult debugging, a security review, deep maths or proofs, long research that needs careful multi-step reasoning.',
-}
 EFFORT_OPTIONS = {
     'low': 'A direct answer is enough; little or no deliberation is needed.',
     'medium': 'Some deliberation is needed, as for an ordinary task.',
     'high': 'Thorough step-by-step reasoning and checking of the result are needed.',
     'xhigh': 'The hardest requests: extensive step-by-step reasoning, many interdependent parts, and careful verification of every result.',
+    'max': 'The extreme end: a proof, a security audit, a plan where one missed detail ruins the whole answer.',
 }
 QUESTIONS = {
-    'model': {'type': 'choice', 'criteria': MODEL_OPTIONS,
-              'instructions': 'Which model is the right size for the request in the message? Prefer the smallest model that will do the job well, '
-                              'but if the request needs to recognise images, read text from pictures or scans, or work with PDFs or other attached images, never pick haiku.'},
     'effort': {'type': 'choice', 'criteria': EFFORT_OPTIONS,
                'instructions': 'How much reasoning effort does the request in the message deserve?'},
 }
@@ -96,6 +86,24 @@ def store_key(key: str) -> None:
 
 def remove_key() -> None:
     key_path().unlink(missing_ok=True)
+
+
+def model_path() -> Path:
+    return key_path().with_name('auto-model')
+
+
+def auto_model() -> str:
+    try:
+        value = model_path().read_text().strip()
+    except (OSError, ValueError, HTTPException):
+        return FALLBACK_MODEL
+    return value if value in AUTO_MODELS else FALLBACK_MODEL
+
+
+def store_auto_model(value: str) -> None:
+    if value not in AUTO_MODELS:
+        raise ValueError('model')
+    write_private(model_path(), value)
 
 
 def call(key: str, text: str, questions: dict) -> dict:
@@ -150,8 +158,8 @@ def _answer(answers: dict, name: str, options: dict) -> str | None:
 
 
 def _full(alias: str) -> str:
-    """The family's current model if the configured list offers it, otherwise Sonnet's."""
-    for name in (alias, FALLBACK_MODEL):
+    """The family's current model if the configured list offers it, otherwise the fallback family's, otherwise Sonnet's."""
+    for name in dict.fromkeys((alias, FALLBACK_MODEL, 'sonnet')):
         try:
             return models.validate(models.LATEST[name])
         except Exception:
@@ -160,8 +168,8 @@ def _full(alias: str) -> str:
 
 
 def pick(text: str, allowed: bool = True) -> dict:
-    """{'model': full model id, 'effort': low/medium/high/xhigh, 'source': 'decision' or 'default'}. Never raises."""
-    alias, effort, source = FALLBACK_MODEL, FALLBACK_EFFORT, 'default'
+    """{'model': full model id, 'effort': low/medium/high/xhigh/max, 'source': 'decision' or 'default'}. Never raises."""
+    alias, effort, source = auto_model(), FALLBACK_EFFORT, 'default'
     text = (text or '').strip()[:TEXT_LIMIT]
     key = read_key() if allowed and text else None
     if key:
@@ -170,12 +178,7 @@ def pick(text: str, allowed: bool = True) -> dict:
         except DecisionError as error:
             log.warning('Auto model choice fell back to the default: %s', error.kind)
         else:
-            chosen_model = _answer(answers, 'model', MODEL_OPTIONS)
-            if chosen_model == 'haiku' and VISION_RE.search(text):
-                chosen_model = 'sonnet'
             chosen_effort = _answer(answers, 'effort', EFFORT_OPTIONS)
-            if chosen_model or chosen_effort:
-                alias = chosen_model or alias
-                effort = chosen_effort or effort
-                source = 'decision'
+            if chosen_effort:
+                effort, source = chosen_effort, 'decision'
     return {'model': _full(alias), 'effort': effort, 'source': source}

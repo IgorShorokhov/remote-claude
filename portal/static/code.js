@@ -967,6 +967,7 @@
     var auto = want === "auto";
     ui.effortSelect.disabled = auto || !modelChoices.length;
     ui.effortSelect.hidden = auto;
+    syncEffortOptions();
     selectValue(ui.effortSelect, effort, "Effort: default");
     ui.effortNote.hidden = !auto;
     ui.effortNote.textContent = "Effort is chosen automatically together with the model.";
@@ -1027,13 +1028,14 @@
   }
 
   function switchModel() {
+    syncEffortOptions();
     if (!idleChat()) return requestControls(true);
     chatIntent[state.chat] = ui.modelSelect.value;
     var chosen = modelName(ui.modelSelect.value);
     ui.controlResult.textContent = "Will start with " + chosen;
     var id = state.chat;
     var body = { model: ui.modelSelect.value };
-    if (/^(low|medium|high|xhigh)$/.test(ui.effortSelect.value)) body.effort = ui.effortSelect.value;
+    if (/^(low|medium|high|xhigh|max)$/.test(ui.effortSelect.value)) body.effort = ui.effortSelect.value;
     P.api("PATCH", "/api/chats/" + id + "/model", body).then(function (data) {
       var chat = chatById(id); if (chat) { chat.model = data.model; chat.effort = data.effort || null; chat.effort_model = data.model; }
       if (state.chat === id) updateModel();
@@ -1063,6 +1065,24 @@
     });
   }
 
+  // The effort menu offers only the levels the chosen model takes (the server sends them with each model, decision 254).
+  var LEVEL_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Xhigh", max: "Max" };
+  var ALL_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+  function levelsOf(id) {
+    var row = modelChoices.filter(function (m) { return m.id === id; })[0];
+    return row && Array.isArray(row.efforts) && row.efforts.length ? row.efforts : ALL_LEVELS;
+  }
+  // A level the new model does not take becomes medium (or the first level it takes). Rebuilt only when the set changes.
+  function syncEffortOptions() {
+    var levels = levelsOf(ui.modelSelect.value), sig = levels.join(","), keep = ui.effortSelect.value;
+    var current = keep && levels.indexOf(keep) < 0 ? (levels.indexOf("medium") >= 0 ? "medium" : levels[0]) : keep;
+    if (ui.effortSig === sig && current === keep) return;
+    ui.effortSig = sig;
+    ui.effortSelect.textContent = "";
+    levels.forEach(function (level) { ui.effortSelect.appendChild(el("option", { value: level, text: LEVEL_LABELS[level] || level })); });
+    selectValue(ui.effortSelect, current || "", "Effort: default");
+  }
+
   function cliModels() {
     ui.modelSelect.textContent = "";
     var ids = (modelChoices.length ? modelChoices.map(function (m) { return m.id; }).filter(function (id) { return id !== "default"; }) : ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
@@ -1071,6 +1091,7 @@
     });
     var session = sessions[state.name] || {};
     ui.modelSelect.value = ids.indexOf(session.model) >= 0 ? session.model : preferredModel;
+    syncEffortOptions();
     selectValue(ui.effortSelect, session.effort || savedEffort(chatById(state.chat), session.model), "Effort not saved");
   }
 
@@ -1382,8 +1403,10 @@
         el("option", { value: "low", text: "Low" }),
         el("option", { value: "medium", text: "Medium" }),
         el("option", { value: "high", text: "High" }),
-        el("option", { value: "xhigh", text: "Xhigh" })
+        el("option", { value: "xhigh", text: "Xhigh" }),
+        el("option", { value: "max", text: "Max" })
       ]);
+      ui.effortSig = "";
       ui.effortNote = el("span", { class: "effort-note muted small" });
       ui.autoHelp = el("div", { class: "model-help muted small", hidden: "hidden" }, [el("span", { text: "Auto: automatic choice " }), P.tip(AUTO_HELP)]);
       cliModels();
@@ -1446,7 +1469,7 @@
       updateModel();
       var modelbar = ui.modelbar = el("div", { class: "model-bar" }, [ui.modelToggle, ui.modelPanel]);
       ui.capacity = el("span", { class: "code-capacity", "aria-live": "polite" });
-      var note = el("p", { class: "code-primary-note muted small" }, [el("span", { text: "Code Web · " }), ui.capacity]);
+      var note = el("p", { class: "code-primary-note muted small" }, [el("span", { text: "Claude Code · " }), ui.capacity]);
       ui.emptyNew = el("button", { type: "button", class: "btn primary", text: "New chat" });
       ui.emptyNew.addEventListener("click", newChat);
       ui.empty = el("div", { class: "chat-empty", hidden: "hidden" }, [el("h2", { text: "Start a new chat" }), ui.emptyNew]);

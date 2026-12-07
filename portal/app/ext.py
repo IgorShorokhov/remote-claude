@@ -396,7 +396,7 @@ def build_router() -> APIRouter:
                     f'<p class="muted">Approve only if the same code is shown in the extension you just opened. You can pause or sign out in the extension at any time.</p>'
                     f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
         else:
-            body = (f'<h1>Sign in to VS Code</h1><p>This gives <strong>{html.escape(row["label"])}</strong> access to Code Web as '
+            body = (f'<h1>Sign in to VS Code</h1><p>This gives <strong>{html.escape(row["label"])}</strong> access to Claude Code as '
                     f'<strong>{html.escape(info["email"])}</strong>.</p><p class="ext-code">{html.escape(wanted)}</p>'
                     f'<p class="muted">Approve only if the same code is shown in VS Code.</p>'
                     f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')

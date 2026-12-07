@@ -81,22 +81,29 @@ def ask(request: dict, timeout: float = 70.0) -> dict:
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(timeout)
     try:
-        s.connect(SOCKET)
-    except OSError:
-        raise Failure("The portal's browser bridge is not running on this server (no socket).")
-    try:
-        s.sendall((json.dumps(request) + "\n").encode())
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = s.recv(1 << 20)
-            if not chunk:
-                raise Failure("The portal closed the connection.")
-            data += chunk
-    except socket.timeout:
-        raise Failure("The portal did not answer in time.")
+        try:
+            s.connect(SOCKET)
+        except OSError:
+            raise Failure("The portal's browser bridge is not running on this server (no socket).") from None
+        try:
+            s.sendall((json.dumps(request) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = s.recv(1 << 20)
+                if not chunk:
+                    raise Failure("The portal closed the connection.")
+                data += chunk
+        except socket.timeout:
+            raise Failure("The portal did not answer in time.") from None
     finally:
         s.close()
-    return json.loads(data)
+    try:
+        reply = json.loads(data)
+    except ValueError:
+        raise Failure("The portal sent a reply this server does not understand.") from None
+    if not isinstance(reply, dict):
+        raise Failure("The portal sent a reply this server does not understand.")
+    return reply
 
 
 def run_tool(name: str, args: dict) -> list:
@@ -135,8 +142,12 @@ def render(result) -> list:
         elif rest:
             parts.append(text(json.dumps(rest, indent=1, ensure_ascii=False)))
         if isinstance(image, dict) and isinstance(image.get("data"), str):
-            base64.b64decode(image["data"], validate=True)
-            parts.append({"type": "image", "data": image["data"], "mimeType": image.get("mimeType", "image/jpeg")})
+            try:
+                base64.b64decode(image["data"], validate=True)
+            except ValueError:
+                parts.append(text("The screenshot came back damaged and was not shown."))
+            else:
+                parts.append({"type": "image", "data": image["data"], "mimeType": image.get("mimeType", "image/jpeg")})
         return parts or [text("ok")]
     return [text(json.dumps(result, indent=1, ensure_ascii=False) if result is not None else "ok")]
 

@@ -39,7 +39,7 @@ TABS_BY_ROLE = {
     "user": [t[0] for t in TABS if t[0] not in OWNER_TABS or t[0] in SHARED_TABS],
 }
 USER_API = ("/api/models", "/api/usage", "/api/sessions", "/api/chats", "/api/history",
-            "/api/prompts", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices", "/api/rustvy", "/api/rustvy-opencode")
+            "/api/prompts", "/api/prefs", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices", "/api/rustvy", "/api/rustvy-opencode")
 USER_API_SUBPATHS = ("/api/personal", "/api/term")
 
 PUBLIC_PATHS = frozenset({"/api/health"})
@@ -48,8 +48,10 @@ PUBLIC_EXT = frozenset({("POST", "/ext/device"), ("POST", "/ext/poll"), ("POST",
                         ("GET", "/ext/enter"), ("GET", "/ext/verify")})
 # The browser extension's socket proves itself with a browser-kind token in its first message (browser_bridge.py).
 PUBLIC_WS = frozenset({"/ext/bridge"})
+PUBLIC_GATES = frozenset({accounts.GATE, accounts.EDUCATION_GATE})
+EDUCATION_AI_PREFIX = "/api/education/ai/"
 RAW_UPLOAD = "/api/uploads/raw"
-RAW_UPLOAD_BACKUP = re.compile(r"/api/backup/chats/[0-9a-f]{32}/uploads/raw")
+RAW_UPLOAD_BACKUP = re.compile(r"/api/(?:backup|backup-opencode)/chats/[0-9a-f]{32}/uploads/raw")
 RAW_UPLOAD_SKILLS = re.compile(r"/api/skills/(import|[a-z0-9][a-z0-9-]{0,63}/upload)")  # archives and skill files as raw bytes
 RAW_UPLOAD_RUSTVY = re.compile(r"/api/(?:rustvy|rustvy-opencode)/chats/[0-9a-f]{32}/uploads/raw")  # chat attachments as raw bytes
 
@@ -60,7 +62,7 @@ def allowed_roles(method: str, path: str) -> frozenset[str]:
     if (method, path) in (("GET", "/ext/authorize"), ("POST", "/ext/approve")):
         return ANY
     if method in READ:
-        if path == "/" or path.startswith("/static/"):
+        if path == "/" or path.startswith("/static/") or path == "/app" or path.startswith("/app/"):
             return ANY
         if path == "/api/me":
             return ANY
@@ -72,8 +74,10 @@ def allowed_roles(method: str, path: str) -> frozenset[str]:
         if path == "/api/vpn" and method in READ:
             return ANY
         # Caddy asks whether this account may open the shared Chat desktop (decision 229).
-        if path == accounts.GATE and method in READ:
+        if path in PUBLIC_GATES and method in READ:
             return ANY
+        if path == "/api/rustvy/config":
+            return ADMIN
         if any(path == prefix or path.startswith(prefix + "/") for prefix in USER_API) or any(path.startswith(prefix + "/") for prefix in USER_API_SUBPATHS):
             return ANY
         return ADMIN
@@ -100,10 +104,17 @@ def _single(headers, name: bytes) -> str | None:
     return s
 
 
-def _origin_ok(headers, host: str) -> bool:
-    if not host:
+def _origin_ok(headers, host: str, alt_hosts: tuple[str, ...] = ()) -> bool:
+    origin = headers.get(b"origin")
+    if not origin or len(origin) != 1:
         return False
-    return headers.get(b"origin") == [f"https://{host}".encode()]
+    schemes = ("https", "http") if config.ALLOW_HTTP else ("https",)
+    allowed = {f"{sch}://{host}".encode() for sch in schemes} if host else set()
+    for alt in alt_hosts:
+        if alt:
+            for sch in schemes:
+                allowed.add(f"{sch}://{alt}".encode())
+    return bool(allowed) and origin[0] in allowed
 
 
 def _json_ct(headers, path: str = "") -> bool:
@@ -116,11 +127,12 @@ def _json_ct(headers, path: str = "") -> bool:
 
 
 class AuthMiddleware:
-    def __init__(self, app, roles: RolesStore, host: str, users=None):
+    def __init__(self, app, roles: RolesStore, host: str, users=None, alt_hosts: tuple[str, ...] = ()):
         self.app = app
         self.roles = roles
         self.users = users
         self.host = host
+        self.alt_hosts = tuple(alt_hosts)
 
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
@@ -141,13 +153,20 @@ class AuthMiddleware:
         if kind == "http" and (method, path) in PUBLIC_EXT:
             await self.app(scope, receive, send)
             return
+        if kind == "http" and path.startswith(EDUCATION_AI_PREFIX):
+            h = _headers(scope)
+            if h.get(b"x-education-internal") != [b"1"] or (method not in READ and not _json_ct(h, path)):
+                await self._deny(kind, send, 403)
+                return
+            await self.app(scope, receive, send)
+            return
         headers = _headers(scope)
         email = _single(headers, b"x-forwarded-email")
         if email is None:
             await self._deny(kind, send, 401)
             return
         email = normalize_email(email)
-        if path.startswith('/api/backup/') and email != BACKUP_OWNER:
+        if (path.startswith('/api/backup/') or path.startswith('/api/backup-opencode/')) and email != BACKUP_OWNER:
             await self._deny(kind, send, 403)
             return
         role = self.roles.role_for(email)
@@ -157,15 +176,21 @@ class AuthMiddleware:
         if _single(headers, b"x-portal-role") != role:
             await self._deny(kind, send, 403)
             return
+        if path != accounts.EDUCATION_GATE and accounts.education_only(email):
+            if kind == "http" and path == "/" and method in READ:
+                await self._redirect(send, "/education/")
+                return
+            await self._deny(kind, send, 403)
+            return
         if role not in allowed_roles(method, path):
             await self._deny(kind, send, 403)
             return
         # Access management is the owner's alone; a section the owner closed for this account is refused (decision 229).
-        if (path.startswith("/api/access") and path != accounts.GATE and email != accounts.owner()) or accounts.denied(email, path) or features.blocked(path):
+        if (path.startswith("/api/access") and path not in PUBLIC_GATES and email != accounts.owner()) or accounts.denied(email, path) or features.blocked(path):
             await self._deny(kind, send, 403)
             return
         if kind == "websocket" or method not in READ:
-            if not _origin_ok(headers, self.host):
+            if not _origin_ok(headers, self.host, self.alt_hosts):
                 await self._deny(kind, send, 403)
                 return
             if kind == "http" and (
@@ -210,6 +235,20 @@ class AuthMiddleware:
         headers = [(b"content-length", b"0"), (b"cache-control", b"no-store")] + ([(b"x-auth-request-email", email.encode())] if email else [])
         await send({"type": "websocket.http.response.start", "status": status, "headers": headers})
         await send({"type": "websocket.http.response.body", "body": b""})
+
+    async def _redirect(self, send, location: str):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 302,
+                "headers": [
+                    (b"location", location.encode("ascii")),
+                    (b"content-length", b"0"),
+                    (b"cache-control", b"no-store"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": b""})
 
     async def _deny(self, kind, send, status: int):
         if kind == "websocket":

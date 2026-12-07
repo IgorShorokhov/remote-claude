@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from starlette.requests import ClientDisconnect
 
 from .security import TABS_BY_ROLE
 
@@ -135,10 +136,13 @@ def build_router(store):
     @router.post('/api/presence')
     async def post(request: Request):
         body = bytearray()
-        async for chunk in request.stream():
-            body.extend(chunk)
-            if len(body) > MAX_BODY:
-                raise HTTPException(413, 'Presence too large')
+        try:
+            async for chunk in request.stream():
+                body.extend(chunk)
+                if len(body) > MAX_BODY:
+                    raise HTTPException(413, 'Presence too large')
+        except ClientDisconnect:
+            return Response(status_code=204)  # the page was closed mid-request; nobody is waiting for the answer
         try:
             payload = json.loads(body)
         except (ValueError, UnicodeDecodeError):

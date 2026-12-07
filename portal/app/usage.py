@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import json
 import logging
 from datetime import datetime
 import os
@@ -8,9 +10,14 @@ import time
 
 from . import agentctl, config, statusline, tmuxctl
 from .errors import TmuxError
+from .usage_periods import WINDOWS, with_resets
 
 SESSION = 'portal@usage'
 TTL = 60.0
+KEEP_DELAY = 10.0
+KEEP_EVERY = 120.0
+KEEP_RECYCLE = 6 * 3600.0
+_kept: dict = {'born': 0.0}
 
 log = logging.getLogger('portal.usage')
 _lock = asyncio.Lock()
@@ -73,88 +80,290 @@ async def _screen():
     return out
 
 
-async def read_cli():
+async def _start_session():
     binary = claude_bin()
     await _tmux('kill-session', '-t', f'={SESSION}')
     cwd = str(config.PORTAL_ROOTS[0]) if config.PORTAL_ROOTS else str(config.HOME)
     rc, _ = await _tmux('new-session', '-d', '-s', SESSION, '-x', '120', '-y', '50', '-c', cwd, '--', binary)
     if rc:
         raise ValueError('could not start service session')
+    for _ in range(60):
+        await asyncio.sleep(.5)
+        screen = await _screen()
+        if 'trust this folder' in screen:
+            raise ValueError('Claude asks to trust the folder')
+        if re.search(r'^❯', screen, re.M):
+            return
+    raise ValueError('Claude did not start')
+
+
+async def _ask_usage():
+    await _tmux('send-keys', '-t', f'={SESSION}:', '-l', '/usage')
+    await asyncio.sleep(.6)
+    await _tmux('send-keys', '-t', f'={SESSION}:', 'Enter')
+    last = ''
+    for _ in range(40):
+        await asyncio.sleep(.5)
+        last = await _screen()
+        try:
+            return parse(last)
+        except ValueError:
+            continue
+    return parse(last)
+
+
+async def read_cli():
     try:
-        for _ in range(60):
-            await asyncio.sleep(.5)
-            screen = await _screen()
-            if 'trust this folder' in screen:
-                raise ValueError('Claude asks to trust the folder')
-            if re.search(r'^❯', screen, re.M):
-                break
-        else:
-            raise ValueError('Claude did not start')
-        await _tmux('send-keys', '-t', f'={SESSION}:', '-l', '/usage')
-        await asyncio.sleep(.6)
-        await _tmux('send-keys', '-t', f'={SESSION}:', 'Enter')
-        last = ''
-        for _ in range(40):
-            await asyncio.sleep(.5)
-            last = await _screen()
-            try:
-                return parse(last)
-            except ValueError:
-                continue
-        return parse(last)
+        await _start_session()
+        return await _ask_usage()
     finally:
         await _tmux('kill-session', '-t', f'={SESSION}')
 
 
-def agent_rows(limits):
-    """Rows for the usage panel from get_usage (ISO reset times) or from rate_limit_event numbers."""
-    rows = []
-    for key, label in (('five_hour', '5h'), ('seven_day', 'Weekly')):
-        window = limits.get(key)
-        if not isinstance(window, dict):
-            return None
+async def read_kept():
+    """Ask /usage in the one long-lived service session, starting it again when it is gone or too old."""
+    rc, _ = await _tmux('has-session', '-t', f'={SESSION}')
+    if rc or time.time() - _kept['born'] >= KEEP_RECYCLE:
+        await _start_session()
+        _kept['born'] = time.time()
+    rows = await _ask_usage()
+    await _tmux('send-keys', '-t', f'={SESSION}:', 'Escape')
+    for _ in range(10):
+        await asyncio.sleep(.5)
         try:
-            used = max(0, min(100, round(float(window.get('utilization', window.get('used_percentage'))))))
-            at = window.get('resets_at')
-            resets = int(datetime.fromisoformat(at).timestamp()) if isinstance(at, str) else int(at)
-        except (TypeError, ValueError):
-            return None
-        rows.append({'label': label, 'used': used, 'left': 100 - used, 'resets': None, 'resets_at': resets})
+            parse(await _screen())
+        except ValueError:
+            return rows
+    _kept['born'] = 0.0
     return rows
 
 
-async def agent_get():
-    live = [c for c in agentctl.hub.chats.values() if c.alive and c.ready]
-    for chat in live:
+def keeper_enabled():
+    chosen = os.environ.get('PORTAL_USAGE_KEEPER')
+    if chosen is not None:
+        return chosen == '1'
+    return config.CHAT_MODE == 'agent' and __file__.startswith('/opt/agent-portal/')
+
+
+def remember_kept(rows):
+    _load_saved()
+    labels = {r['label'] for r in rows}
+    older = [dict(observed_at=_mem['at']) | r for r in _mem['rows'] or [] if r['label'] not in labels]
+    remember(rows + older, 'claude_cli_usage')
+
+
+async def _keep_once():
+    try:
+        remember_kept(await asyncio.wait_for(read_kept(), 70))
+    except (ValueError, asyncio.TimeoutError, OSError) as error:
+        log.warning('usage reading failed: %s', str(error) or 'timeout')
+        _kept['born'] = 0.0
+
+
+async def _keep_forever():
+    await asyncio.sleep(KEEP_DELAY)
+    while True:
         try:
-            reply = await chat.request('get_usage', timeout=10)
-        except TmuxError:
+            await _keep_once()
+        except Exception:
+            log.exception('usage keeper failed')
+        await asyncio.sleep(KEEP_EVERY)
+
+
+@contextlib.asynccontextmanager
+async def lifespan():
+    task = asyncio.create_task(_keep_forever()) if keeper_enabled() else None
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+def _agent_row(label, window):
+    if not isinstance(window, dict):
+        return None
+    try:
+        used = max(0, min(100, round(float(window.get('utilization', window.get('used_percentage'))))))
+        at = window.get('resets_at')
+        if isinstance(at, str):
+            at = datetime.fromisoformat(at).timestamp()
+        resets = int(at) if at is not None else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return {'label': label, 'used': used, 'left': 100 - used, 'resets': None, 'resets_at': resets}
+
+
+def agent_rows(limits):
+    rows = [_agent_row(label, limits.get(key)) for label, key, _ in WINDOWS]
+    return [r for r in rows if r is not None] or None
+
+
+FRESH = 20.0          # a reading younger than this is served as it is
+WAIT_FIRST = 8.0      # with nothing remembered at all, wait this long for the first reading
+ASK_TIMEOUT = 6.0     # one running chat gets this long to answer get_usage
+CLI_EVERY = 600.0     # the slow Claude CLI reading is the last resort and runs at most this often
+_mem: dict = {'rows': None, 'at': 0.0, 'source': None, 'loaded': False}
+_flight: dict = {'task': None, 'cli_at': 0.0}
+
+
+def _saved_path():
+    return config.HOME / '.local/state/agent-portal/usage-last.json'
+
+
+def _load_saved():
+    if _mem['loaded']:
+        return
+    _mem['loaded'] = True
+    try:
+        data = json.loads(_saved_path().read_text())
+        if isinstance(data.get('rows'), list) and isinstance(data.get('at'), (int, float)):
+            rows = with_resets(data['rows'], data['at'])
+            _mem.update(rows=rows, at=float(data['at']), source=data.get('source'))
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        pass
+
+
+def remember(rows, source='claude_agent'):
+    """Keep the newest reading in memory and on disk, so a restart of the portal does not erase the limits."""
+    now = time.time()
+    previous = freshest()
+    rows = with_resets(rows, now, previous[0] if previous else ())
+    _mem.update(rows=rows, at=now, source=source, loaded=True)
+    try:
+        path = _saved_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_name('.tmp-usage')
+        temp.write_text(json.dumps({'rows': rows, 'at': now, 'source': source}))
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+    except OSError:
+        log.warning('usage reading could not be saved')
+
+
+def freshest():
+    """(rows, time, source) of the newest reading from the memory, the disk or the rate-limit events of running chats, else None."""
+    _load_saved()
+    saved = _mem['rows'] or []
+    by_label = {r['label']: r for r in saved}
+    rates = agentctl.usage_now()
+    changed = False
+    for label, key, _ in WINDOWS:
+        event = rates.get(key)
+        row = _agent_row(label, event)
+        if row is None:
             continue
-        rows = agent_rows(reply.get('rate_limits') or {})
-        if rows:
-            now = time.time()
-            return {'ok': True, 'rows': rows, 'checked_at': now, 'last_ok_at': now, 'error': None, 'source': 'claude_agent'}
-    rows = agent_rows(agentctl.usage_now())
-    if rows and rows[0]['resets_at'] > time.time():
-        now = time.time()
-        return {'ok': True, 'rows': rows, 'checked_at': now, 'last_ok_at': now, 'error': None, 'source': 'claude_agent'}
-    return {'ok': False, 'rows': [], 'checked_at': time.time(), 'last_ok_at': None, 'error': 'Open a chat to see the limits', 'source': 'claude_agent'}
+        seen = event.get('seen') or 0
+        old = by_label.get(label)
+        if old is None or seen > old.get('observed_at', _mem['at']):
+            row['observed_at'] = seen
+            by_label[label] = with_resets([row], seen, [old] if old else [])[0]
+            changed = True
+    if not saved and len(by_label) != len(WINDOWS):
+        return None
+    if changed:
+        rows = [dict(observed_at=_mem['at']) | by_label[label] for label, _, _ in WINDOWS if label in by_label]
+        return rows, min(r['observed_at'] for r in rows), 'claude_agent'
+    return (saved, min(r.get('observed_at', _mem['at']) for r in saved), _mem['source']) if saved else None
+
+
+def settle(rows, now):
+    """A window whose reset time has passed starts again from zero: show that instead of the old figure."""
+    out = []
+    for row in rows:
+        row = dict(row)
+        if row.get('resets_at') and row['resets_at'] <= now:
+            row.update(used=0, left=100, resets=None, resets_at=None, expired=True)
+        out.append(row)
+    return out
+
+
+async def _ask_chat(chat):
+    reply = await chat.request('get_usage', timeout=ASK_TIMEOUT)
+    rows = agent_rows(reply.get('rate_limits') or {})
+    if not rows:
+        raise TmuxError(502, 'no limits in the reply')
+    return rows
+
+
+async def _refresh():
+    live = [c for c in agentctl.hub.chats.values() if c.alive and c.ready]
+    pending = {asyncio.ensure_future(_ask_chat(c)) for c in live}
+    try:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception() is None:
+                    remember(task.result())
+                    return
+    finally:
+        for task in pending:
+            task.cancel()
+    if keeper_enabled():
+        return
+    cli = _flight.get('cli')
+    if (cli is None or cli.done()) and time.time() - _flight['cli_at'] >= CLI_EVERY:
+        _flight['cli_at'] = time.time()
+        _flight['cli'] = asyncio.ensure_future(_read_cli_once())
+
+
+async def _read_cli_once():
+    try:
+        remember(await asyncio.wait_for(read_cli(), 50), 'claude_cli_usage')
+    except (ValueError, asyncio.TimeoutError, OSError) as error:
+        log.warning('usage reading failed: %s', str(error) or 'timeout')
+
+
+def start_refresh():
+    task = _flight['task']
+    if task is None or task.done():
+        _flight['task'] = task = asyncio.ensure_future(_refresh())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    return task
+
+
+async def agent_get(refresh=False):
+    """Answer at once from the newest reading and refresh behind it; wait only when there has never been a reading."""
+    now = time.time()
+    best = freshest()
+    task = None
+    if refresh or best is None or now - best[1] > FRESH:
+        task = start_refresh()
+    if best is None and task is not None:
+        try:
+            await asyncio.wait_for(asyncio.shield(task), WAIT_FIRST)
+        except (asyncio.TimeoutError, Exception):
+            pass
+        best = freshest()
+    running = any(t is not None and not t.done() for t in (_flight['task'], _flight.get('cli')))
+    if best is None:
+        live = any(c.alive and c.ready for c in agentctl.hub.chats.values())
+        return {'ok': False, 'rows': [], 'checked_at': now, 'last_ok_at': None, 'source': 'claude_agent', 'refreshing': running,
+                'error': 'Reading the limits…' if running else 'Open a chat to see the limits' if not live else 'No reading yet'}
+    rows, at, source = best
+    return {'ok': True, 'rows': settle(rows, now), 'checked_at': at, 'last_ok_at': at, 'error': None, 'source': source or 'claude_agent',
+            'refreshing': running, 'age': max(0, int(now - at))}
 
 
 async def get(refresh=False):
     if config.CHAT_MODE == 'agent':
-        return await agent_get()
+        return await agent_get(refresh)
     if not refresh:
         fast = await asyncio.to_thread(statusline.read)
         if fast:
+            _state['anchors'] = fast[1]
             return {'ok': True, 'rows': fast[1], 'checked_at': fast[0], 'last_ok_at': fast[0], 'error': None, 'source': 'claude_statusline'}
     async with _lock:
         now = time.time()
         if refresh or _state['checked'] is None or now - _state['checked'] > TTL:
             _state['checked'] = now
             try:
-                _state['data'] = await asyncio.wait_for(read_cli(), 60)
-                _state['ok_at'] = now
+                rows = await asyncio.wait_for(read_cli(), 60)
+                now = time.time()
+                _state['data'] = _state['anchors'] = with_resets(rows, now, _state.get('anchors') or ())
+                _state['checked'] = _state['ok_at'] = now
                 _state['error'] = None
             except (ValueError, asyncio.TimeoutError, OSError) as e:
                 _state['data'] = None
@@ -162,7 +371,7 @@ async def get(refresh=False):
                 log.warning('usage check failed: %s', _state['error'])
         return {
             'ok': _state['data'] is not None,
-            'rows': _state['data'] or [],
+            'rows': settle(_state['data'] or [], time.time()),
             'checked_at': _state['checked'],
             'last_ok_at': _state['ok_at'],
             'error': _state['error'],

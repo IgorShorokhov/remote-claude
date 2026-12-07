@@ -1,38 +1,31 @@
 import argparse
-import hmac
-import os
 import sys
 
 from fastapi import HTTPException
-from .backup_agent import DEFAULT_PROVIDER_URL, available_models, key_path, provider_config, provider_path, transport_key, write_private, write_provider
+from . import provider_store
+from .backup_agent import (
+    DEFAULT_PROVIDER_NAME,
+    DEFAULT_PROVIDER_URL,
+    available_models,
+    key_path,
+    provider_config,
+    provider_path,
+    transport_key,
+)
 
 
 def install(stream, replace=False, base_url=None):
-    key = stream.read(4098).strip()
-    if not key or len(key) > 4096 or not key.isascii() or any(c.isspace() or ord(c) < 33 or ord(c) > 126 for c in key):
-        raise ValueError('Недопустимый формат ключа')
-    target = key_path()
-    existed = target.exists()
-    if replace:
-        write_private(target, key)
-    else:
-        try:
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        except FileExistsError:
-            if not hmac.compare_digest(transport_key(), key):
-                raise ValueError('Другой ключ уже установлен; замена требует подтверждения replace') from None
-        else:
-            with os.fdopen(fd, 'w') as dest:
-                os.fchmod(dest.fileno(), 0o600)
-                dest.write(key)
-                dest.flush()
-                os.fsync(dest.fileno())
-    if not hmac.compare_digest(transport_key(), key):
-        raise ValueError('Повторная проверка ключа не пройдена')
-    if base_url is not None:
-        if existed and not replace and base_url != provider_config()['base_url']:
-            raise ValueError('Смена провайдера требует подтверждения replace')
-        write_private(provider_path(), write_provider(base_url))
+    provider_store.install_key(
+        stream,
+        key_path(),
+        provider_path(),
+        transport_key,
+        provider_config,
+        DEFAULT_PROVIDER_URL,
+        DEFAULT_PROVIDER_NAME,
+        replace=replace,
+        base_url=base_url,
+    )
 
 
 def main():
