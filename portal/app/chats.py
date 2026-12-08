@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard
-from . import agentctl, chat_lifecycle, chat_models, chat_runtime, cli_controls, config, decision, fsroots, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, users
+from . import agentctl, chat_lifecycle, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, users
 from .history import UUID_RE, HistoryIndex, scrub
 
 TITLE_LEN = 60
@@ -660,6 +660,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 raise _tm(e)
             folder = (item or record or {}).get("cwd") or (session or {}).get("path")
             try:
+                await asyncio.to_thread(limits.sync_safely)
                 await asyncio.to_thread(history.delete, sid)
             except OSError:
                 raise HTTPException(500, "Could not delete the chat file on the server")

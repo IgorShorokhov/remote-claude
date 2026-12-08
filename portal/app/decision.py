@@ -106,6 +106,22 @@ def store_auto_model(value: str) -> None:
     write_private(model_path(), value)
 
 
+def compact_path() -> Path:
+    return key_path().with_name('auto-compact')
+
+
+def auto_compact() -> bool:
+    """Off unless the owner switched it on: compacting costs one more request that reads the whole chat."""
+    try:
+        return compact_path().read_text().strip() == 'on'
+    except (OSError, ValueError, HTTPException):
+        return False
+
+
+def store_auto_compact(enabled: bool) -> None:
+    write_private(compact_path(), 'on' if enabled else 'off')
+
+
 def call(key: str, text: str, questions: dict) -> dict:
     try:
         with httpx.Client(timeout=TIMEOUT, trust_env=False, follow_redirects=False) as client:

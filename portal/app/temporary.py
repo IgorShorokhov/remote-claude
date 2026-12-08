@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from . import chat_lifecycle, decision, outbox, ownership, transcript, usage_stats, users
+from . import chat_lifecycle, decision, limits, outbox, ownership, transcript, usage_stats, users
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +65,7 @@ def purge(history: Path, value: str) -> None:
     found = transcripts(history, value)
     if not found:
         return
+    limits.sync_safely()
     usage_stats.record_general([str(p) for p in found])
     side = found[0].with_suffix("")
     if side.is_dir() and not side.is_symlink():

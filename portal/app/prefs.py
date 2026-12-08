@@ -15,6 +15,7 @@ log = logging.getLogger(__name__)
 FOLDER = "prefs"
 FILE = "chats.json"
 TEMP_FILE = "temporary.json"
+WELCOME_FILE = "welcome.json"
 MAX_BYTES = 4096
 MIN_IDLE_MINUTES = 5
 MAX_IDLE_MINUTES = 7 * 24 * 60
@@ -156,8 +157,36 @@ def describe_temporary() -> dict:
     }
 
 
+class WelcomeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    seen: bool
+
+
+def welcome_seen() -> bool:
+    """An unreadable setting counts as seen, so a broken store never shows the introduction on every visit."""
+    try:
+        with prompts.store(FOLDER) as fd:
+            return _read(fd, WELCOME_FILE).get("seen") is True
+    except (HTTPException, OSError):
+        return True
+
+
+def set_welcome_seen(value: bool) -> None:
+    with prompts.store(FOLDER) as fd:
+        _write(fd, {"seen": value}, WELCOME_FILE)
+
+
 def build_router() -> APIRouter:
     router = APIRouter()
+
+    @router.get("/api/prefs/welcome")
+    async def get_welcome():
+        return {"seen": welcome_seen()}
+
+    @router.put("/api/prefs/welcome")
+    async def put_welcome(body: WelcomeIn):
+        set_welcome_seen(body.seen)
+        return {"seen": body.seen}
 
     @router.get("/api/prefs/chats")
     async def get_chats():

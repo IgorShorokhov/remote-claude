@@ -355,13 +355,25 @@ def clean_label(value: str, kind: str = "vscode") -> str:
     return value or DEFAULT_LABELS.get(kind, "VS Code")
 
 
+def public_hosts() -> list[str]:
+    """Every name the portal is reached by: the main one first, then PORTAL_ALT_HOSTS (the Tailscale Funnel name)."""
+    return [h for h in dict.fromkeys((config.PORTAL_HOST.lower(), *config.PORTAL_ALT_HOSTS)) if h]
+
+
+def public_origin(host: str | None) -> str:
+    """The address a device came by, if it is one of ours; the main one otherwise."""
+    known = public_hosts()
+    wanted = (host or "").lower().removesuffix(":443")
+    return f"https://{wanted if wanted in known else known[0]}" if known else ""
+
+
 def build_router() -> APIRouter:
     r = APIRouter()
 
     @r.post("/ext/device")
-    async def device(body: DeviceIn):
+    async def device(body: DeviceIn, request: Request):
         code, user = grants.start(clean_label(body.label, body.kind), body.kind)
-        base = f"https://{config.PORTAL_HOST}" if config.PORTAL_HOST else ""
+        base = public_origin(request.headers.get("host")) if config.PORTAL_HOST else ""
         return {"device_code": code, "user_code": user, "verification_uri": f"{base}/ext/authorize",
                 "expires_in": PENDING_TTL, "interval": 3}
 

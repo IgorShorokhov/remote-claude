@@ -12,7 +12,7 @@ import time
 import httpx
 
 from . import api_agent_tools as tools
-from . import provider_errors
+from . import notify, provider_errors, users
 
 # Without it the provider applied its own default (32 768 for Claude), and a big file written in one tool call was cut in half (19 Nov 2026).
 MAX_OUTPUT_TOKENS = 64_000
@@ -268,7 +268,14 @@ def start(sid, turn_id, request, save, prompt, root, ask):
             return None
         run = Run(sid, turn_id)
         RUNS[sid] = run
-    run.thread = threading.Thread(target=work, args=(run, request, save, prompt, root, ask), name=f'api-agent-{sid[:8]}', daemon=True)
+    uid = users.current.get()
+
+    def turn():
+        work(run, request, save, prompt, root, ask)
+        if not run.cancel.is_set():
+            notify.push(uid or users.primary_id(), 'Claude', 'The answer is ready', '/', run.sid)
+
+    run.thread = threading.Thread(target=turn, name=f'api-agent-{sid[:8]}', daemon=True)
     run.thread.start()
     return run
 

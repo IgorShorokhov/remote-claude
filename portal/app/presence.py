@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
+from . import notify
 from .security import TABS_BY_ROLE
 
 PRESENCE_PATH = Path('/run/agent-portal/presence.json')
@@ -151,6 +152,7 @@ def build_router(store):
             store.update(payload, request.scope['portal'], time.time())
         except OSError:
             raise HTTPException(503, 'Presence unavailable')
+        notify.seen(request.scope['portal']['user'], payload['client_id'], payload['visible'] and payload['focused'])
         tabs = controller_tabs()
         allowed = TABS_BY_ROLE[request.scope['portal']['role']]
         return JSONResponse({'ok': True, 'tabs': {k: v for k, v in tabs.items() if k in allowed}}, headers={'Cache-Control': 'no-store'})

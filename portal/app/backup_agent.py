@@ -368,6 +368,11 @@ def short_title(text):
     return title if len(title) <= 60 else title[:57].rsplit(' ', 1)[0] + '…'
 
 
+class AutoCompactInput(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    enabled: bool
+
+
 class AutoModelInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
     model: Literal['sonnet', 'opus']
@@ -390,6 +395,20 @@ def build_router():
         except (OSError, HTTPException):
             raise HTTPException(503, 'Configuration storage unavailable') from None
         return auto_model_status()
+
+    @router.get('/auto-compact')
+    def auto_compact_status():
+        from . import decision
+        return {'enabled': decision.auto_compact()}
+
+    @router.put('/auto-compact')
+    def auto_compact_set(body: AutoCompactInput):
+        from . import decision
+        try:
+            decision.store_auto_compact(body.enabled)
+        except (OSError, HTTPException):
+            raise HTTPException(503, 'Configuration storage unavailable') from None
+        return auto_compact_status()
 
     @router.get('/decision-key')
     def decision_key_status():

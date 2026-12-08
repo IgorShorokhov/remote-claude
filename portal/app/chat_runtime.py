@@ -67,7 +67,7 @@ def file_stamp(sid):
 
 def compaction_due(sid):
     """The id of the latest answer when the chat is big enough to compact and that state was not tried yet, else None."""
-    path = transcript.locate(config.HISTORY_DIR, sid)
+    path = transcript.locate(config.HISTORY_DIR, sid) if decision.auto_compact() else None
     if path is None:
         return None
     tokens, marker = transcript.context_tokens(path)

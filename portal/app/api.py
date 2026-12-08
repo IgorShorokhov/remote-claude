@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard, is_admin
-from . import agentctl, backupinfo, chat_lifecycle, chat_models, cli_controls, cli_prompt, config, decision, dictation, fileview, fsroots, models, pcguard, syncinfo, temporary, term, tmuxctl, transcript, uploads, usage, usage_stats
+from . import agentctl, agents_view, backupinfo, chat_lifecycle, chat_models, cli_controls, cli_prompt, config, decision, dictation, fileview, fsroots, limits, models, ownership, pcguard, syncinfo, temporary, term, tmuxctl, transcript, uploads, usage, usage_stats
 from .history import UUID_RE, HistoryIndex
 from .model_observation import ModelObserver
 
@@ -334,6 +334,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
     async def compact(name: str, body: CompactIn):
         if body.confirm != name or not body.confirm_idle:
             raise HTTPException(400, "Confirm Claude is idle with an empty prompt")
+        await asyncio.to_thread(limits.check)
         instructions = re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", body.instructions).strip()
         try:
             if agentctl.has(name):
@@ -510,9 +511,29 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     raise HTTPException(409, "Chat is open in a session; close it first")
         except tmuxctl.TmuxError as e:
             raise _tm(e)
+        await asyncio.to_thread(limits.sync_safely)
         if not await asyncio.to_thread(history.delete, sid):
             raise HTTPException(404, "no such session")
         return {"ok": True}
+
+    async def helpers_of(sid: str):
+        if not UUID_RE.fullmatch(sid):
+            raise HTTPException(400, "bad id")
+        path = await asyncio.to_thread(transcript.locate, config.HISTORY_DIR, sid)
+        if path is None or not await asyncio.to_thread(ownership.owns, sid):
+            raise HTTPException(404, "no such session")
+        return path
+
+    @r.get("/api/history/{sid}/agents")
+    async def chat_helpers(sid: str):
+        return {"agents": await asyncio.to_thread(agents_view.listing, await helpers_of(sid))}
+
+    @r.get("/api/history/{sid}/agents/{agent}")
+    async def chat_helper(sid: str, agent: str):
+        found = await asyncio.to_thread(agents_view.detail, await helpers_of(sid), agent)
+        if found is None:
+            raise HTTPException(404, "no such helper")
+        return found
 
     @r.post("/api/history/{sid}/resume", status_code=201)
     async def history_resume(sid: str, body: EmptyIn):

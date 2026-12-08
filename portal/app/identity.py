@@ -81,6 +81,21 @@ OWNER_PERMISSIONS = {"allow": ["Bash", "Read", "Edit", "Write", "NotebookEdit", 
                                "mcp__laptop-browser", "mcp__laptop-pc", *OWNER_CONNECTORS]}
 
 
+# The owner decided (decision 277): nothing runs on Haiku. The alias is remapped, which also covers the built-in agents that name it.
+MODEL_FLOOR = {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-sonnet-5-5"}
+
+ORCHESTRATION = (
+    "Helpers (subagents and dynamic workflows): the people here do not write tasks for helpers or workflow scripts, so you decide and "
+    "write them yourself. Do small and sequential work yourself. Use subagents for independent parts that can run side by side, for "
+    "broad searches and for a second check of an important result. Use a dynamic workflow when the same step has to run over many items "
+    "or results need cross-checking; the account holder opts into this, but say in one plain sentence what it will do and that it spends "
+    "much more of the limit, and keep it as small as the job allows. Never use Haiku: the lowest choice is Sonnet at low effort, for "
+    "simple lookups; use Sonnet medium or higher for real work and Opus for hard reasoning. Report in plain words what each helper did. "
+    "The page lets the person open each helper's work; when they send a correction or ask to stop one, pass it on with SendMessage, "
+    "stop it with TaskStop, or redo that part."
+)
+
+
 def mcp_config(uid: str | None = None) -> str:
     def server(installed: str, name: str) -> dict:
         path = installed if os.path.exists(installed) else str(Path(__file__).with_name(name))
@@ -91,12 +106,12 @@ def mcp_config(uid: str | None = None) -> str:
 def settings(who: str, agent: bool = False) -> str:
     voice = {} if agent else VOICE
     if who == OWNER:
-        return json.dumps({"autoMemoryEnabled": False, **voice, "permissions": OWNER_PERMISSIONS, "hooks": {**PROMPT_HOOK, "PreToolUse": [
+        return json.dumps({"autoMemoryEnabled": False, "env": MODEL_FLOOR, **voice, "permissions": OWNER_PERMISSIONS, "hooks": {**PROMPT_HOOK, "PreToolUse": [
             {"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": WAKE_BROWSER}]}]}})
     # The global CLAUDE.md is the owner's: its server and laptop notes stay out of other accounts' chats.
     own = str(config.HOME / ".claude/CLAUDE.md")
     # Guest chats run as the same Linux user, which has passwordless sudo: a guest's sudo would be root, so it is denied here.
-    return json.dumps({"autoMemoryEnabled": False, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
+    return json.dumps({"autoMemoryEnabled": False, "env": MODEL_FLOOR, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
                        "hooks": PROMPT_HOOK, "permissions": {**BROWSER_PERMISSIONS, "deny": [*OWNER_CONNECTORS, "Bash(sudo:*)"]}})
 
 PROMPTS = {
@@ -129,7 +144,7 @@ def common(who: str | None = None, outbox: bool = True, skills: bool = True, wid
 
 
 def claude_args(who: str, agent: bool = False) -> list[str]:
-    sections = [common(who)] + [title + "\n\n" + neutralize(body) for title, body in personal.parts()]
+    sections = [common(who), ORCHESTRATION] + [title + "\n\n" + neutralize(body) for title, body in personal.parts()]
     path = personal.write_context("\n\n".join(sections) + "\n")
     args = ["--system-prompt-snapshot", "off", "--settings", settings(who, agent), "--append-system-prompt-file", str(path)]
     uid = users.device_uid()

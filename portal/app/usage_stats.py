@@ -123,8 +123,8 @@ def general_replies(now):
     return out
 
 
-def collect(now=None):
-    now = time.time() if now is None else now
+def records(now):
+    """Every reply of the kept period, once per message id."""
     records = {}
     with _lock:
         seen = set()
@@ -146,9 +146,15 @@ def collect(now=None):
                     records[key] = old.merge(rec) if old else rec
         for path in _files.keys() - seen:
             del _files[path]
-    owners = {r.sid for r in records.values()}
+    return records
+
+
+def collect(now=None):
+    now = time.time() if now is None else now
+    found = records(now)
+    owners = {r.sid for r in found.values()}
     owners = {sid: ownership.recorded(sid) or users.primary_id() for sid in owners}
-    replies = [(owners[r.sid], r.when, r.model, api_cost(r.model, r.tokens), r.tokens) for r in records.values() if now-KEEP <= r.when <= now]
+    replies = [(owners[r.sid], r.when, r.model, api_cost(r.model, r.tokens), r.tokens) for r in found.values() if now-KEEP <= r.when <= now]
     return replies + general_replies(now)
 
 

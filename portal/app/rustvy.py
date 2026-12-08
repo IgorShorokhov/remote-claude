@@ -22,7 +22,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import api_agent_run, api_agent_tools, config, decision, identity, outbox, personal, provider_store, uploads, users
+from . import api_agent_run, api_agent_tools, config, decision, identity, limits, outbox, personal, provider_store, uploads, users
 from .transcript import status as transcript_status
 
 DEFAULT_PROVIDER_URL = 'https://rustvy.com/v1'
@@ -560,6 +560,7 @@ def build_router():
 
     @router.post('/chats/{sid}/messages', status_code=202)
     def send(sid: str, body: MessageInput):
+        limits.refuse_unmetered()
         if not provider_status()['ready'] or not available():
             raise HTTPException(503, 'provider not connected · no key set')
         if body.effort == 'default':
@@ -631,6 +632,7 @@ def build_router():
 
     @router.post('/chats/{sid}/compact')
     def compact(sid: str, parsed: provider_store.CompactInput):
+        limits.refuse_unmetered()
         if parsed.confirm != sid or not parsed.confirm_idle:
             raise HTTPException(400, 'Confirm the chat is idle')
         if running(sid):

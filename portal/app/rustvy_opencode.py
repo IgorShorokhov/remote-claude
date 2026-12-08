@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, fsroots, identity, opencode_chats, opencode_client, outbox, personal, rustvy, users
+from . import config, fsroots, identity, limits, opencode_chats, opencode_client, outbox, personal, rustvy, users
 from .transcript import status as transcript_status
 
 
@@ -347,6 +347,7 @@ def build_router() -> APIRouter:
     @router.post("/chats/{sid}/messages", status_code=202)
     def send(sid: str, body: MessageInput):
         account_allowed()
+        limits.refuse_unmetered()
         if not rustvy.provider_status()["ready"]:
             raise HTTPException(503, "provider not connected · no key set")
         if body.effort == "default":
@@ -393,6 +394,7 @@ def build_router() -> APIRouter:
     @router.post("/chats/{sid}/compact")
     def compact(sid: str, body: CompactInput):
         account_allowed()
+        limits.refuse_unmetered()
         if body.confirm != sid or not body.confirm_idle:
             raise HTTPException(400, "Confirm the chat is idle")
         if running(sid):

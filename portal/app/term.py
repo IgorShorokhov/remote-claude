@@ -10,7 +10,7 @@ import termios
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from . import agent_ws, agentctl, chat_runtime, cli_controls, config, identity, ownership, tmuxctl, transcript
+from . import agent_ws, agentctl, chat_runtime, cli_controls, config, identity, limits, ownership, tmuxctl, transcript
 from .code_events import OutputParser
 from .cli_preview import CliPreview
 from .history import UUID_RE, submission
@@ -230,6 +230,8 @@ async def bridge(ws: WebSocket, name: str) -> None:
                                 preview.resize(*size)
                         except OSError:
                             return
+                if data is not None and data not in (b"\x03", b"\x1b") and limits.exhausted():
+                    continue
                 if data is not None:
                     if cli_controls.busy(name):
                         await ws.close(code=1013)

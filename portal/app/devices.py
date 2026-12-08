@@ -46,12 +46,11 @@ def agent_version() -> str:
 
 def portal_origin(request: Request | None = None) -> str:
     if config.PORTAL_HOST:
-        return f"https://{config.PORTAL_HOST}"
+        return ext.public_origin(request.headers.get("host") if request is not None else None)
     return str(request.base_url).rstrip("/") if request is not None else ""
 
 
 EXTENSION_DEFAULT = re.compile(r'(\n\s*portal: )"https://[^"]*"')
-OLD_PORTALS_LIST = re.compile(r'const OLD_PORTAL_SUFFIXES = \[[^\]]*\];')
 
 
 def extension_zip(portal: str) -> bytes:
@@ -63,10 +62,7 @@ def extension_zip(portal: str) -> bytes:
             data = source.read(item)
             if portal and item.filename.endswith("lib/store.js"):
                 text = data.decode("utf-8")
-                own = re.search(r'\n\s*portal: "(https://[^"]*)"', text)
                 text = EXTENSION_DEFAULT.sub(lambda m: m.group(1) + json.dumps(portal), text, count=1)
-                if not own or own[1] != portal:  # a friend's copy has no reason to react to the owner's retired private network
-                    text = OLD_PORTALS_LIST.sub("const OLD_PORTAL_SUFFIXES = [];", text, count=1)
                 data = text.encode("utf-8")
             dest.writestr(item, data)
     return out.getvalue()
@@ -115,7 +111,7 @@ def build_router() -> APIRouter:
                 item.update({k: live[tid].get(k) for k in ("os", "host", "version", "state", "connected_at")})
             rows.append(item)
         rows.sort(key=lambda d: (not d["online"], d["kind"], d["label"].lower()))
-        return {"devices": rows, "portal": portal_origin(request), "agent_version": agent_version(), "extension": EXTENSION_ZIP.exists(),
+        return {"devices": rows, "portal": portal_origin(request), "addresses": ext.public_hosts(), "agent_version": agent_version(), "extension": EXTENSION_ZIP.exists(),
                 "removed": removed_notice(who["email"])}
 
     @r.delete("/api/devices/notice")
@@ -141,8 +137,10 @@ def build_router() -> APIRouter:
         return {"revoked": True}
 
     @r.get("/api/devices/download/{what}")
-    async def download(what: str, request: Request):
-        origin = portal_origin(request)
+    async def download(what: str, request: Request, via: str = ""):
+        if via and via not in ext.public_hosts():
+            raise HTTPException(400, "unknown portal address")
+        origin = f"https://{via}" if via else portal_origin(request)
         if what == "windows":
             return attachment(windows_setup(origin), "ClaudePortal-Setup.cmd")
         if what == "unix":

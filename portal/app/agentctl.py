@@ -13,7 +13,7 @@ import time
 import uuid
 from collections import deque
 
-from . import config, models, users
+from . import config, models, notify, users
 from .errors import TmuxError
 from .tasks import keep
 
@@ -80,6 +80,8 @@ class Chat:
         self.last_activity = float(self.meta.get("started") or time.time())
         self.asked: list[tuple[str, str]] = []
         self.loading = False
+        self.live_after = 0
+        self.compacted = False
 
     # --- reading the line log -------------------------------------------------------------------------------------------------
     def apply(self, seq, d, line):
@@ -135,6 +137,7 @@ class Chat:
                 self.requests[message["request_id"]] = request
                 self.asked = []
                 self.emit({"type": "agent_state", "sid": self.session_id})
+                self.call_user(self.needs(request))
         elif kind == "system":
             sub = message.get("subtype")
             if sub == "init":
@@ -152,6 +155,7 @@ class Chat:
                     # Claude writes the user's message to the history just before it asks the model: tell the page to look.
                     self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
             elif sub == "compact_boundary":
+                self.compacted = True
                 self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
         elif kind == "stream_event":
             self.apply_stream(message.get("event") or {})
@@ -163,6 +167,10 @@ class Chat:
         elif kind == "user":
             self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
         elif kind == "result":
+            if self.compacted:
+                self.compacted = False
+            else:
+                self.call_user("The answer is ready" if not message.get("is_error") else "Claude stopped with an error")
             self.busy = False
             self.compacting = False
             self.blocks.clear()
@@ -171,6 +179,20 @@ class Chat:
             self.emit({"type": "agent_state", "sid": self.session_id})
         elif kind == "rate_limit_event":
             self.hub.note_rate(message.get("rate_limit_info"))
+
+    @staticmethod
+    def needs(request) -> str:
+        tool = request.get("tool_name") or "tool"
+        data = request.get("input") if isinstance(request.get("input"), dict) else {}
+        if tool == "AskUserQuestion":
+            questions = [q for q in data.get("questions", []) if isinstance(q, dict)]
+            return "Question: " + str(questions[0].get("question", "")) if questions else "Claude has a question"
+        return f"Claude asks permission to use {request.get('display_name') or tool}"
+
+    def call_user(self, text):
+        """Push to the chat's owner, but not for lines replayed from the log after a restart."""
+        if self.seq > self.live_after:
+            notify.later(users.session_owner(self.meta.get("owner")), str(self.meta.get("title") or "Claude Code"), text, "/#code", self.name)
 
     def apply_stream(self, event):
         what = event.get("type")
@@ -505,6 +527,7 @@ class Hub:
         chat.alive = bool(info.get("alive"))
         chat.pid = info.get("pid")
         newest = info.get("seq") if isinstance(info.get("seq"), int) else 0
+        chat.live_after = newest
         reply = await self.send({"op": "attach", "name": name, "after": max(chat.seq, newest - REPLAY_LINES)})
         if reply.get("ok") and chat.alive and not chat.models and not chat.loading:
             keep(asyncio.create_task(chat.load_models()))

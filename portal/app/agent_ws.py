@@ -9,7 +9,7 @@ import json
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from . import agentctl, chat_namer, chat_runtime, config, identity
+from . import agentctl, chat_namer, chat_runtime, config, identity, limits
 from .errors import TmuxError
 
 MAX_MESSAGE = 16372
@@ -87,6 +87,9 @@ async def bridge(ws: WebSocket, name: str) -> None:
                 body = request.get("text")
                 if not valid_text(body):
                     await ws.send_json({"v": 1, "type": "code_events", "events": [{"type": "agent_error", "sid": chat.session_id, "detail": "Unsupported message"}]})
+                    continue
+                if await asyncio.to_thread(limits.blocked):
+                    await ws.send_json({"v": 1, "type": "code_events", "events": [{"type": "agent_error", "sid": chat.session_id, "detail": limits.SPENT}]})
                     continue
                 try:
                     await chat.say(identity.neutralize(body.replace("\r\n", "\n").replace("\r", "\n")))
