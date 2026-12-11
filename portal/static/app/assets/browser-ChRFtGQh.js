@@ -1,0 +1,1 @@
+import{t as e}from"./DesktopScreen-BuS50RSD.js";import{h as t}from"./index-DIzvYZAd.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`browser`,tab:t,active:r})}export{r as default};
