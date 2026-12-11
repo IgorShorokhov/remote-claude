@@ -50,10 +50,14 @@ def read_tail(uid, path, modified, size):
     return {}
 
 
-def snapshot(sid, records):
+_UNSET = object()
+
+
+def snapshot(sid, records, path=_UNSET):
     saved = records.get(sid, {})
     saved = {key: saved[key] for key in ('model', 'effort', 'model_source', 'model_saved_at', 'effort_model', 'effort_source', 'effort_saved_at', 'auto') if key in saved}
-    path = transcript.locate(config.HISTORY_DIR, sid)
+    if path is _UNSET:
+        path = transcript.locate(config.HISTORY_DIR, sid)
     actual = {}
     if path is not None:
         try:

@@ -190,7 +190,7 @@ EOTS
 			}
 		}
 
-		@ext_public path /ext/device /ext/poll /ext/ticket /ext/revoke /ext/enter /ext/bridge
+		@ext_public path /ext/device /ext/poll /ext/ticket /ext/revoke /ext/enter /ext/bridge /.well-known/assetlinks.json
 		handle @ext_public {
 			import portal_proxy {args[0]}
 		}
@@ -779,6 +779,8 @@ EOT
   check 403 "ext/device по произвольному пути внутри /ext/" admin GET /ext/other
   check 200 "ext/bridge: сокет расширения Chrome (Origin chrome-extension, Upgrade) доходит до портала без входа" none GET /ext/bridge -H "Origin: chrome-extension://abcdefghijklmnopabcdefghijklmnop" -H "Connection: Upgrade" -H "Upgrade: websocket"
   deny_body "до ext/bridge дошла почта" '"X-Forwarded-Email": "admin'
+  check 200 "открытый assetlinks.json для приложения Android" none GET /.well-known/assetlinks.json
+  deny_body "до assetlinks.json дошла почта" '"X-Forwarded-Email": "admin'
   check 403 "ext/bridge/other не открыт" admin GET /ext/bridge/other -H "Origin: chrome-extension://abcdefghijklmnopabcdefghijklmnop"
   out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/")
   total=$((total+1)); echo "$out" | grep -i '^content-security-policy:' | grep -qi "frame-ancestors 'self' vscode-webview: vscode-file:" || { fails=$((fails+1)); echo "ОШИБКА: у портала нет frame-ancestors для VS Code"; }

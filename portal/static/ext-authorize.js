@@ -20,8 +20,8 @@
         headers: { "Content-Type": "application/json", "X-Portal": "1" },
         body: JSON.stringify({ code: approve.dataset.code })
       }).then(function (r) {
-        if (!r.ok) throw new Error(r.status === 404 ? "The code expired. Start again in VS Code." : "Could not approve (" + r.status + ").");
-        say("Approved. You can go back to VS Code.");
+        if (!r.ok) throw new Error(r.status === 404 ? "The code expired. Start again where you got it." : "Could not approve (" + r.status + ").");
+        say("Approved. You can close this page and go back.");
         approve.hidden = true;
       }).catch(function (e) {
         say(e.message);

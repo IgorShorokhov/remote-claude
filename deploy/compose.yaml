@@ -25,6 +25,7 @@ services:
     depends_on: [host]
     environment:
       PORTAL_HOST: ${PORTAL_HOST:?set PORTAL_HOST in .env}
+      PORTAL_ALT_HOSTS: ${PORTAL_ALT_HOSTS:-}
       PORTAL_OWNER_EMAIL: ${OWNER_EMAIL:?set OWNER_EMAIL in .env}
       PORTAL_AGENT_HOST_SOCKET: /run/agent-host/host.sock
       PORTAL_FEATURES: ${PORTAL_FEATURES:-prompts,skills,instructions,memory,console,education}

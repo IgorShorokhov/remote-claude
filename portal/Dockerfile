@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PORTAL_CLAUDE_BIN=/usr/local/bin/claude \
     PORTAL_ROLES_FILE=/etc/agent-system/roles.txt
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client tmux \
+    && apt-get install -y --no-install-recommends ca-certificates curl git openssh-client openssl tmux \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 --shell /bin/bash claude
 RUN HOME=/tmp/claude-install bash -c 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash -s "$0"' "$CLAUDE_VERSION" \

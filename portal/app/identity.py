@@ -1,9 +1,10 @@
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
-from . import config, ext, personal, statusline, users
+from . import config, connectors, ext, personal, statusline, users
 
 OWNER = "owner"
 GUEST = "guest"
@@ -62,9 +63,11 @@ SETTINGS = json.dumps({"autoMemoryEnabled": False, **VOICE, "hooks": {**PROMPT_H
     {"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": WAKE_BROWSER}]}]}})
 
 
-# claude.ai connectors follow the subscription, and Claude in Chrome drives the agent's browser with the owner's sign-ins.
+# claude.ai connectors follow the subscription. They are off in portal chats (decision 279): every account links its own services in
+# Settings, Connections. Claude in Chrome drives the agent's browser with the owner's sign-ins.
 OWNER_CONNECTORS = tuple("mcp__claude_ai_" + name for name in (
-    "Gmail", "Google_Calendar", "Google_Drive", "Google_Docs", "Google_Sheets", "Google_Slides", "Canva", "Claude_Docs")) + ("mcp__claude-in-chrome",)
+    "Gmail", "Google_Calendar", "Google_Drive", "Google_Docs", "Google_Sheets", "Google_Slides", "Canva", "Claude_Docs"))
+OWNER_BROWSER = "mcp__claude-in-chrome"
 
 # Every account's chats can drive that account's own Chrome and computers through the device bridge (browser_bridge.py). The MCP servers
 # get the account in PORTAL_DEVICE_USER, so a command only reaches the devices their owner connected.
@@ -78,11 +81,12 @@ BROWSER_PERMISSIONS = {"allow": ["mcp__laptop-browser", "mcp__laptop-pc"], "ask"
 # The owner's chats run without confirmation prompts (decision 243). The deny rules for secrets live in the managed settings
 # (/etc/claude-code/managed-settings.json, infra/42-claude-code.sh), which outrank these, so they still hold. Guests keep BROWSER_PERMISSIONS.
 OWNER_PERMISSIONS = {"allow": ["Bash", "Read", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
-                               "mcp__laptop-browser", "mcp__laptop-pc", *OWNER_CONNECTORS]}
+                               "mcp__laptop-browser", "mcp__laptop-pc", OWNER_BROWSER],
+                     "deny": list(OWNER_CONNECTORS)}
 
 
 # The owner decided (decision 277): nothing runs on Haiku. The alias is remapped, which also covers the built-in agents that name it.
-MODEL_FLOOR = {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-sonnet-5-5"}
+MODEL_FLOOR = {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-sonnet-5-5", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
 
 ORCHESTRATION = (
     "Helpers (subagents and dynamic workflows): the people here do not write tasks for helpers or workflow scripts, so you decide and "
@@ -97,10 +101,14 @@ ORCHESTRATION = (
 
 
 def mcp_config(uid: str | None = None) -> str:
+    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+
     def server(installed: str, name: str) -> dict:
         path = installed if os.path.exists(installed) else str(Path(__file__).with_name(name))
-        return {"command": "/usr/bin/python3", "args": [path], **({"env": {"PORTAL_DEVICE_USER": uid}} if uid else {})}
-    return json.dumps({"mcpServers": {"laptop-browser": server(BROWSER_MCP, "browser_mcp.py"), "laptop-pc": server(PC_MCP, "pc_mcp.py")}})
+        return {"command": py, "args": [path], **({"env": {"PORTAL_DEVICE_USER": uid}} if uid else {})}
+    account = uid or users.primary_id()
+    return json.dumps({"mcpServers": {"laptop-browser": server(BROWSER_MCP, "browser_mcp.py"), "laptop-pc": server(PC_MCP, "pc_mcp.py"),
+                                      **(connectors.servers(account) if account else {})}})
 
 
 def settings(who: str, agent: bool = False) -> str:
@@ -112,7 +120,7 @@ def settings(who: str, agent: bool = False) -> str:
     own = str(config.HOME / ".claude/CLAUDE.md")
     # Guest chats run as the same Linux user, which has passwordless sudo: a guest's sudo would be root, so it is denied here.
     return json.dumps({"autoMemoryEnabled": False, "env": MODEL_FLOOR, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
-                       "hooks": PROMPT_HOOK, "permissions": {**BROWSER_PERMISSIONS, "deny": [*OWNER_CONNECTORS, "Bash(sudo:*)"]}})
+                       "hooks": PROMPT_HOOK, "permissions": {**BROWSER_PERMISSIONS, "deny": [*OWNER_CONNECTORS, OWNER_BROWSER, "Bash(sudo:*)", f"Read(/{config.HOME}/.local/state/agent-portal/**)"]}})
 
 PROMPTS = {
     OWNER: (

@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from .config import PORTAL_ALT_HOSTS, PORTAL_HOST, ROLES_FILE, STATIC_DIR, USERS_FILE, WEB_DIST_DIR
-from . import accounts, browser_bridge, education_ai, features, chats, config, devices, ext, identity, limits, memory_job, notify, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, usage, users, vpn
+from . import accounts, browser_bridge, connectors, education_ai, features, chats, config, devices, ext, identity, limits, memory_job, notify, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, usage, users, vpn
 from .api import build_router
 from .history import HistoryIndex
 from .roles import RolesStore
@@ -19,6 +19,10 @@ from .security import TABS, TABS_BY_ROLE, AuthMiddleware, BACKUP_OWNER
 
 
 IMMUTABLE = "private, max-age=31536000, immutable"
+WEEK = "private, max-age=604800"
+# The web build puts a hash of the content into these names, so a phone never has to ask about them again.
+HASHED = re.compile(r"(?:app/)?assets/[^/]+-[A-Za-z0-9_-]{8}\.(?:js|css|woff2?|svg|png)")
+STEADY = re.compile(r"(?:app/)?(?:fonts/[^/]+\.woff2|(?:icon|apple-touch-icon)[^/]*\.png|claude\.svg)")
 
 
 class PortalStatic(StaticFiles):
@@ -26,7 +30,9 @@ class PortalStatic(StaticFiles):
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
         versioned = "v" in parse_qs(scope.get("query_string", b"").decode("ascii", "replace"))
-        response.headers["Cache-Control"] = IMMUTABLE if versioned and response.status_code in (200, 304) else "no-cache"
+        found = response.status_code in (200, 304)
+        keep = IMMUTABLE if versioned or HASHED.fullmatch(path) else WEEK if STEADY.fullmatch(path) else "no-cache"
+        response.headers["Cache-Control"] = keep if found else "no-cache"
         if path == "sw.js":
             response.headers["Service-Worker-Allowed"] = "/"
         if path.endswith(".webmanifest"):
@@ -140,6 +146,7 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
     app.include_router(personal.build_router(identity.common, memory_job.status))
     app.include_router(prefs.build_router())
     app.include_router(notify.build_router())
+    app.include_router(connectors.build_router())
     app.include_router(speech.build_router())
     from . import backup_agent, backup_opencode
     app.include_router(backup_agent.build_router())
@@ -161,6 +168,7 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
         allowed = [i for i in allowed if i != 'access' or info['email'] == accounts.owner()]
         allowed = accounts.allowed_tabs(info['email'], features.tabs(allowed))
         return {
+            "addresses": ext.public_hosts(),
             "email": info["email"],
             "role": info["role"],
             "user": info.get("user"),

@@ -42,7 +42,7 @@ USER_API = ("/api/models", "/api/usage", "/api/sessions", "/api/chats", "/api/hi
             "/api/prompts", "/api/prefs", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices", "/api/rustvy", "/api/rustvy-opencode")
 USER_API_SUBPATHS = ("/api/personal", "/api/term")
 
-PUBLIC_PATHS = frozenset({"/api/health"})
+PUBLIC_PATHS = frozenset({"/api/health", "/.well-known/assetlinks.json"})
 # The extension's sign-in carries its own secrets (device code, token, one-time ticket, signed cookie); /ext/verify only answers Caddy.
 PUBLIC_EXT = frozenset({("POST", "/ext/device"), ("POST", "/ext/poll"), ("POST", "/ext/ticket"), ("POST", "/ext/revoke"),
                         ("GET", "/ext/enter"), ("GET", "/ext/verify")})

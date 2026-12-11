@@ -185,6 +185,10 @@ class HistoryIndex:
         hidden = temporary.sid()
         return [i for i in res if i["id"] != hidden and ownership.owns(i["id"], i["cwd"])]
 
+    def paths(self) -> dict[str, Path]:
+        with self._lock:
+            return {sid: Path(path) for sid, path, _ in self._files()}
+
     def texts(self, path: str) -> list[str]:
         try:
             st = os.stat(path, follow_symlinks=False)

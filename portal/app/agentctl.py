@@ -408,7 +408,9 @@ class Chat:
 
     async def operate(self, model=None, effort=None):
         if self.working:
-            raise TmuxError(409, "Claude must be idle")
+            busy = TmuxError(409, "Claude must be idle")
+            busy.model_unchanged = True  # nothing was sent: the page keeps showing the model that is in use
+            raise busy
         # A level the model does not take is refused here, before the CLI is asked: the CLI would answer with its own error.
         target = model or self.meta.get("model") or self.current_model
         if effort is not None and models.efforts_for(target) and effort not in models.efforts_for(target):

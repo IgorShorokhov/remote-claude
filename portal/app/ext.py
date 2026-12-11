@@ -307,7 +307,7 @@ def check(internal, cookie):
 class DeviceIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     label: str = Field(default="VS Code", max_length=60)
-    kind: Literal["vscode", "browser", "pc"] = "vscode"
+    kind: Literal["vscode", "browser", "pc", "app"] = "vscode"
 
 
 class PollIn(BaseModel):
@@ -347,7 +347,7 @@ def page(title: str, body: str, script: str = "") -> HTMLResponse:
     return HTMLResponse(text, headers={"Cache-Control": "no-store"})
 
 
-DEFAULT_LABELS = {"vscode": "VS Code", "browser": "Chrome", "pc": "Computer"}
+DEFAULT_LABELS = {"vscode": "VS Code", "browser": "Chrome", "pc": "Computer", "app": "Mac app"}
 
 
 def clean_label(value: str, kind: str = "vscode") -> str:
@@ -388,7 +388,7 @@ def build_router() -> APIRouter:
         info = request.scope["portal"]
         wanted = code.strip().upper()
         row = grants.by_user_code(wanted) if CODE_RE.fullmatch(wanted) else None
-        heading = {"pc": "Connect computer", "browser": "Connect Chrome"}.get((row or {}).get("kind"), "Sign in to VS Code")
+        heading = {"pc": "Connect computer", "browser": "Connect Chrome", "app": "Sign in to the app"}.get((row or {}).get("kind"), "Sign in to VS Code")
         if row is None:
             body = ('<h1>Sign in to VS Code</h1><p>Enter the code shown in VS Code.</p>'
                     '<input id="ext-code" maxlength="9" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false">'
@@ -400,6 +400,12 @@ def build_router() -> APIRouter:
                     f'<p class="ext-code">{html.escape(wanted)}</p>'
                     f'<p class="muted">Approve only if the same code is shown in the installer you just ran. You can pause Claude on that computer '
                     f'or disconnect it here at any time.</p>'
+                    f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
+        elif row.get("kind") == "app":
+            body = (f'<h1>Sign in to the app</h1><p>This signs <strong>{html.escape(row["label"])}</strong> in to the portal as '
+                    f'<strong>{html.escape(info["email"])}</strong>, with the same access as signing in in a browser.</p>'
+                    f'<p class="ext-code">{html.escape(wanted)}</p>'
+                    f'<p class="muted">Approve only if the same code is shown in the app you have just opened. You can sign it out later in Computers.</p>'
                     f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
         elif row.get("kind") == "browser":
             body = (f'<h1>Let Claude control Chrome</h1><p>This lets Claude, signed in as <strong>{html.escape(info["email"])}</strong>, '
@@ -428,7 +434,7 @@ def build_router() -> APIRouter:
         if found is None:
             raise HTTPException(401, "unauthorized")
         tid, row = found
-        if row.get("kind", "vscode") != "vscode":
+        if row.get("kind", "vscode") not in ("vscode", "app"):
             raise HTTPException(401, "unauthorized")
         tokens.touch(tid)
         return {"ticket": grants.ticket(tid), "email": row["email"]}
@@ -436,11 +442,13 @@ def build_router() -> APIRouter:
     @r.get("/ext/enter")
     async def enter(ticket: str = ""):
         tid = grants.redeem(ticket) if SECRET_RE.fullmatch(ticket) else None
-        if tid is None or tokens.row(tid) is None:
-            return Response("Sign-in link expired. Reopen the view in VS Code.", status_code=401, media_type="text/plain", headers={"Cache-Control": "no-store"})
-        response = RedirectResponse("/?embed=vscode", status_code=303)
+        row = tokens.row(tid) if tid is not None else None
+        if row is None:
+            return Response("Sign-in link expired. Open it again from the app.", status_code=401, media_type="text/plain", headers={"Cache-Control": "no-store"})
+        own_window = row.get("kind") == "app"
+        response = RedirectResponse("/" if own_window else "/?embed=vscode", status_code=303)
         response.headers["Cache-Control"] = "no-store"
-        response.headers.append("Set-Cookie", f"{COOKIE}={session_cookie(tid)}; Max-Age={COOKIE_TTL}; Path=/; Secure; HttpOnly; SameSite=None; Partitioned")
+        response.headers.append("Set-Cookie", f"{COOKIE}={session_cookie(tid)}; Max-Age={COOKIE_TTL}; Path=/; Secure; HttpOnly; {'SameSite=Lax' if own_window else 'SameSite=None; Partitioned'}")
         return response
 
     @r.post("/ext/revoke")

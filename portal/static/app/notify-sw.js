@@ -25,3 +25,25 @@ self.addEventListener('notificationclick', (event) => {
     }),
   )
 })
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url)
+  if (event.request.method !== 'POST' || url.pathname !== '/app/share-target') return
+  event.respondWith(
+    event.request
+      .formData()
+      .then(async (form) => {
+        const cache = await caches.open('portal-share')
+        const files = form.getAll('files').filter((item) => typeof item !== 'string')
+        const words = [form.get('title'), form.get('text')].filter(Boolean).join('\n')
+        if (words) files.push(new File([words], 'shared-text.txt', { type: 'text/plain' }))
+        await Promise.all(
+          files.slice(0, 10).map((file, index) =>
+            cache.put(`/app/shared/${Date.now()}-${index}`, new Response(file, { headers: { 'content-type': file.type, 'x-name': encodeURIComponent(file.name) } })),
+          ),
+        )
+      })
+      .catch(() => undefined)
+      .then(() => Response.redirect('/#share', 303)),
+  )
+})

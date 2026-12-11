@@ -147,10 +147,9 @@ def push(uid: str, title: str, body: str, url: str, tag: str, even_if_watching=F
     """Returns how many devices accepted the push."""
     if not even_if_watching and watching(uid):
         return 0
+    # Kept even with no browser subscribed: the Mac app asks for it itself.
+    _latest[uid] = {"title": title[:80], "body": " ".join(body.split())[:BODY_MAX], "url": url, "tag": tag, "at": time.time()}
     found = devices(uid)
-    if not found:
-        return 0
-    _latest[uid] = {"title": title[:80], "body": " ".join(body.split())[:BODY_MAX], "url": url, "tag": tag}
     sent = 0
     for endpoint in found:
         try:

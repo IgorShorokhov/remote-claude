@@ -24,6 +24,7 @@ expect() {
 }
 expect 200 "$(sock -H 'X-Forwarded-Email: owner@test.invalid' -H 'X-Portal-Role: admin' http://localhost/api/me)" "portal answers the owner"
 expect 403 "$(sock -H 'X-Forwarded-Email: stranger@test.invalid' -H 'X-Portal-Role: admin' http://localhost/api/me)" "portal refuses a stranger"
+expect 200 "$(sock -H 'X-Forwarded-Email: owner@test.invalid' -H 'X-Portal-Role: admin' http://localhost/api/prefs/notifications)" "portal generates push VAPID key (openssl)"
 "$engine" exec "$tag-caddy" grep -q 'owner@test\\.invalid\$ admin' /etc/caddy/roles/roles.caddy && echo "ok role map generated"
 "$engine" exec "$tag-caddy" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 && echo "ok caddy config is valid"
 "$engine" exec "$tag-host" claude --version

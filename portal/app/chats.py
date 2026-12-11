@@ -227,15 +227,21 @@ def build_router(history: HistoryIndex) -> APIRouter:
         for sid, record in records.items():
             if sid not in seen and "/education-ai" not in (record.get("cwd") or ""):
                 out.append({"id": sid, "title": titles.get(sid) or "New chat", "cwd": record["cwd"], "modified": record["modified"], "active": False, "awake": False, "name": None, "claude": False, "empty": True})
+        had_live = False
         for item in out:
             if item.get('name'):
+                had_live = True
                 await chat_models.remember_session(item['name'])
-        records = await asyncio.to_thread(chat_lifecycle.load)
-        for item in out:
-            remembered = await asyncio.to_thread(chat_models.snapshot, item['id'], records)
-            item.update(remembered)
-            if remembered.get('model') and remembered != {key: records.get(item['id'], {}).get(key) for key in remembered}:
-                await asyncio.to_thread(chat_lifecycle.save, item['id'], item['awake'], item['cwd'], item['modified'], **remembered)
+        def apply_models(current_records):
+            if had_live:
+                current_records = chat_lifecycle.load()
+            known_paths = history.paths()
+            for item in out:
+                remembered = chat_models.snapshot(item['id'], current_records, path=known_paths.get(item['id']))
+                item.update(remembered)
+                if remembered.get('model') and remembered != {key: current_records.get(item['id'], {}).get(key) for key in remembered}:
+                    chat_lifecycle.save(item['id'], item['awake'], item['cwd'], item['modified'], **remembered)
+        await asyncio.to_thread(apply_models, records)
         out.sort(key=lambda c: (0 if c.get("temporary") else 1, -c["modified"]))
         return {
             "chats": out,

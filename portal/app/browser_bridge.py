@@ -34,7 +34,7 @@ BROWSER_TOOLS = frozenset({
     "eval", "wait", "file_upload",
 })
 PC_TOOLS = frozenset({"pc_info", "pc_run", "pc_read", "pc_write", "pc_edit", "pc_list",
-                      "cu_screenshot", "cu_zoom", "cu_click", "cu_move", "cu_drag", "cu_scroll", "cu_type", "cu_key", "cu_cursor"})
+                      "cu_screenshot", "cu_zoom", "cu_click", "cu_move", "cu_drag", "cu_scroll", "cu_type", "cu_key", "cu_cursor", "cu_elements"})
 TOOLS = BROWSER_TOOLS | PC_TOOLS
 KINDS = ("browser", "pc")
 NO_DEVICE = {
@@ -232,7 +232,8 @@ async def serve_extension(ws: WebSocket, hub: Hub, roles, accounts=None) -> None
                      "screen": info.get("screen") is True})
     hub.add(device)
     try:
-        await device.send({"type": "hello_ok", "id": tid, "kind": kind, "label": device.label, "email": device.email})
+        await device.send({"type": "hello_ok", "id": tid, "kind": kind, "label": device.label, "email": device.email,
+                           "addresses": [f"https://{host}" for host in ext.public_hosts()]})
         update = agent_update(device.info["version"]) if kind == "pc" else None
         if update is not None:
             await device.send(update)

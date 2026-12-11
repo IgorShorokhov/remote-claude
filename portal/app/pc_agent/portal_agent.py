@@ -42,7 +42,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.5"
+VERSION = "0.3.7"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WIN = sys.platform == "win32"
 MAC = sys.platform == "darwin"
@@ -1588,7 +1588,29 @@ def tool_cursor(args: dict) -> dict:
     return {"x": x, "y": y}
 
 
-CU_TOOLS = {"cu_screenshot": tool_screenshot, "cu_zoom": tool_zoom, "cu_click": tool_click, "cu_move": tool_move, "cu_drag": tool_drag,
+def elements_helper() -> Path:
+    named = os.environ.get("REMOTE_CLAUDE_ELEMENTS")
+    return Path(named) if named else Path.home() / "Applications" / "Remote Claude.app" / "Contents" / "MacOS" / "rc-elements"
+
+
+def tool_elements(args: dict) -> dict:
+    """Buttons, fields and texts of the front window as the system itself describes them, in pixels of the latest screenshot."""
+    d = need_screen()
+    helper = elements_helper()
+    if not MAC or not helper.is_file():
+        raise ToolError("screen_elements needs the Remote Claude app on a Mac (Computers tab of the portal). Use screen_screenshot instead.")
+    try:
+        data = json.loads(subprocess.run([str(helper)], capture_output=True, timeout=20).stdout)
+        found = data["elements"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        raise ToolError("The elements could not be read. Allow Accessibility for Remote Claude, or use screen_screenshot.") from None
+    scale = SHOT["scale"] or min(1.0, SCREEN_EDGE / max(d.size()))
+    left, top = SHOT["origin"]
+    rows = [f'{e["role"]} "{e["label"]}" at {round((e["x"] - left) * scale)},{round((e["y"] - top) * scale)}' for e in found]
+    return {"app": data.get("app", ""), "window": data.get("window", ""), "elements": rows}
+
+
+CU_TOOLS = {"cu_elements": tool_elements, "cu_screenshot": tool_screenshot, "cu_zoom": tool_zoom, "cu_click": tool_click, "cu_move": tool_move, "cu_drag": tool_drag,
             "cu_scroll": tool_scroll, "cu_type": tool_type, "cu_key": tool_key, "cu_cursor": tool_cursor}
 
 
@@ -1657,6 +1679,18 @@ def answer(ws: WebSocket, command: dict, slots: threading.BoundedSemaphore) -> N
         slots.release()
 
 
+def remember_addresses(token: str, offered) -> None:
+    """The portal's other names, kept for when the one used now stops answering (one may work only with a VPN, another only without)."""
+    found = [a for a in offered if isinstance(a, str) and a.startswith("https://")][:4] if isinstance(offered, list) else []
+    config = read_config()
+    if found and config.get("token") == token and config.get("addresses") != found:
+        write_config({**config, "addresses": found})
+
+
+def addresses(config: dict) -> list:
+    return list(dict.fromkeys([config["portal"], *config.get("addresses", [])]))
+
+
 def session(portal: str, token: str, stop: threading.Event) -> str:
     """One connection, from hello to the end. Returns why it ended: 'auth' (refused), 'removed' (settings deleted), 'reload' (paired again), 'stopped' or 'lost'."""
     parts = urllib.parse.urlsplit(portal)
@@ -1671,6 +1705,7 @@ def session(portal: str, token: str, stop: threading.Event) -> str:
             return "auth" if greeting.get("code") == "auth" else "lost"
         if greeting.get("type") != "hello_ok":
             return "lost"
+        remember_addresses(token, greeting.get("addresses"))
         log(f"connected to {portal} as {greeting.get('label')}")
         set_status("connected", portal)
         last_state, last_ping, last_seen, last_check = None, time.monotonic(), time.monotonic(), time.monotonic()
@@ -1796,12 +1831,13 @@ def cmd_run(args) -> int:
     except OSError as error:
         log(f"settings window unavailable: {error}")
     start_tray(stop)
-    delay = 1.0
+    delay, turn = 1.0, 0
     log(f"agent {VERSION} started")
     while not stop.is_set():
         began = time.monotonic()
+        known = addresses(read_config() or config)
         try:
-            why = session(config["portal"], config["token"], stop)
+            why = session(known[turn % len(known)], config["token"], stop)
         except (OSError, Closed, ssl.SSLError, ValueError) as error:
             why = "lost"
             set_status("offline", str(error)[:200])
@@ -1825,7 +1861,10 @@ def cmd_run(args) -> int:
             continue
         if stop.is_set():
             break
-        delay = 1.0 if time.monotonic() - began > 60 else min(delay * 2, 60.0)
+        steady = time.monotonic() - began > 60
+        if not steady:
+            turn += 1
+        delay = 1.0 if steady or turn % len(known) else min(delay * 2, 60.0)
         set_status("offline", "reconnecting")
         stop.wait(delay + random.random())
     set_status("stopped")

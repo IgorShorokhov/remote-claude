@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import re
+import tarfile
 import time
 import zipfile
 from pathlib import Path
@@ -17,8 +18,19 @@ from . import browser_bridge, config, ext
 
 AGENT_DIR = Path(__file__).with_name("pc_agent")
 DIST_DIR = Path(__file__).with_name("downloads")
+APP_SOURCES = Path(__file__).with_name("mac_app")
 EXTENSION_ZIP = DIST_DIR / "claude-browser-bridge.zip"
 TID_RE = re.compile(r"[0-9a-f]{8}")
+LISTED = (*browser_bridge.KINDS, "app")
+
+
+def apps_dir() -> Path:
+    """Apps built for this installation (android/build.sh); they carry its address and signature, so they are not in git."""
+    return config.HOME / ".local" / "state" / "agent-portal" / "apps"
+
+
+def apk() -> Path:
+    return apps_dir() / "RemoteClaude.apk"
 
 
 def notice_file() -> Path:
@@ -88,6 +100,24 @@ def unix_setup(portal: str) -> bytes:
     return render("setup_unix.sh", portal).encode("ascii")
 
 
+def mac_setup(portal: str) -> bytes:
+    """A script that builds the Mac app on the Mac itself from the sources inside it: nothing to sign, any processor."""
+    sources = {name: (APP_SOURCES / name).read_bytes() for name in ("main.swift", "Elements.swift", "build.sh")}
+    sources["portal_agent.py"] = agent_source()
+    icon = config.STATIC_DIR / "app" / "icon-512.png"
+    if icon.is_file():
+        sources["icon.png"] = icon.read_bytes()
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode="w:gz") as archive:
+        for name, data in sources.items():
+            entry = tarfile.TarInfo(name)
+            entry.size, entry.mode = len(data), 0o644
+            archive.addfile(entry, io.BytesIO(data))
+    text = (AGENT_DIR / "setup_mac.sh").read_text()
+    others = " ".join(f"https://{host}" for host in ext.public_hosts() if f"https://{host}" != portal)
+    return text.replace("@PORTAL@", portal).replace("@ALTERNATES@", others).replace("@FILES_B64@", base64.encodebytes(packed.getvalue()).decode().strip()).encode("ascii")
+
+
 def attachment(body: bytes, name: str, kind: str = "application/octet-stream") -> Response:
     return Response(body, media_type=kind, headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store",
                                                     "X-Content-Type-Options": "nosniff"})
@@ -96,6 +126,14 @@ def attachment(body: bytes, name: str, kind: str = "application/octet-stream") -
 def build_router() -> APIRouter:
     r = APIRouter()
 
+    @r.get("/.well-known/assetlinks.json")
+    async def assetlinks():
+        # Android reads this without signing in: it names the signature of the app that may show this site without an address bar.
+        path = apps_dir() / "assetlinks.json"
+        if not path.is_file():
+            raise HTTPException(404, "no app is built")
+        return Response(path.read_bytes(), media_type="application/json")
+
     @r.get("/api/devices")
     async def listing(request: Request):
         who = request.scope["portal"]
@@ -103,7 +141,7 @@ def build_router() -> APIRouter:
         now = time.time()
         rows = []
         for tid, row in ext.tokens.load().items():
-            if row.get("email") != who["email"] or row.get("kind") not in browser_bridge.KINDS or row.get("expires", 0) <= now:
+            if row.get("email") != who["email"] or row.get("kind") not in LISTED or row.get("expires", 0) <= now:
                 continue
             item = {"id": tid, "kind": row["kind"], "label": row.get("label") or "", "created": row.get("created"), "used": row.get("used"),
                     "online": tid in live}
@@ -111,7 +149,7 @@ def build_router() -> APIRouter:
                 item.update({k: live[tid].get(k) for k in ("os", "host", "version", "state", "connected_at")})
             rows.append(item)
         rows.sort(key=lambda d: (not d["online"], d["kind"], d["label"].lower()))
-        return {"devices": rows, "portal": portal_origin(request), "addresses": ext.public_hosts(), "agent_version": agent_version(), "extension": EXTENSION_ZIP.exists(),
+        return {"devices": rows, "portal": portal_origin(request), "addresses": ext.public_hosts(), "agent_version": agent_version(), "extension": EXTENSION_ZIP.exists(), "android": apk().is_file(),
                 "removed": removed_notice(who["email"])}
 
     @r.delete("/api/devices/notice")
@@ -130,7 +168,7 @@ def build_router() -> APIRouter:
     async def disconnect(tid: str, request: Request):
         who = request.scope["portal"]
         row = ext.tokens.row(tid) if TID_RE.fullmatch(tid) else None
-        if row is None or row.get("email") != who["email"] or row.get("kind") not in browser_bridge.KINDS:
+        if row is None or row.get("email") != who["email"] or row.get("kind") not in LISTED:
             raise HTTPException(404, "no such device")
         ext.tokens.revoke(tid)
         request.app.state.browser.drop_token(tid)
@@ -145,8 +183,12 @@ def build_router() -> APIRouter:
             return attachment(windows_setup(origin), "ClaudePortal-Setup.cmd")
         if what == "unix":
             return attachment(unix_setup(origin), "claude-portal-setup.sh", "text/x-shellscript")
+        if what == "mac":
+            return attachment(mac_setup(origin), "remote-claude-mac.sh", "text/x-shellscript")
         if what == "agent":
             return attachment(agent_source(), "portal_agent.py", "text/x-python")
+        if what == "android" and apk().is_file():
+            return attachment(apk().read_bytes(), "RemoteClaude.apk", "application/vnd.android.package-archive")
         if what == "extension" and EXTENSION_ZIP.exists():
             return attachment(extension_zip(origin), "claude-browser-bridge.zip", "application/zip")
         raise HTTPException(404, "no such file")
