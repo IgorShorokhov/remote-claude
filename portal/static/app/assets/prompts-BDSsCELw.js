@@ -1,0 +1,1 @@
+import{Q as e,rt as t}from"./index-BClnVIrG.js";var n=t();function r(){let[t,r]=(0,n.useState)(null);return(0,n.useEffect)(()=>{let t=!0;return e(`/api/me`,{quiet:!0}).then(e=>{t&&r(e)},()=>{}),()=>{t=!1}},[]),t}export{r as t};

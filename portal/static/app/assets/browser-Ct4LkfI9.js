@@ -1,0 +1,1 @@
+import{t as e}from"./DesktopScreen-C1kY9lKC.js";import{h as t}from"./index-BClnVIrG.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`browser`,tab:t,active:r})}export{r as default};
