@@ -166,7 +166,7 @@ EOTS
 			X-Content-Type-Options nosniff
 			Referrer-Policy no-referrer
 			X-Robots-Tag "noindex, nofollow"
-			Permissions-Policy "camera=(), microphone=(self), geolocation=()"
+			Permissions-Policy "camera=(self), microphone=(self), geolocation=()"
 		}
 
 		@signin_sub {

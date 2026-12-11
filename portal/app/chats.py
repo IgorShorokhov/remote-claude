@@ -6,13 +6,14 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard
-from . import agentctl, chat_lifecycle, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, users
+from . import agentctl, chat_lifecycle, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, uploads, users
 from .history import UUID_RE, HistoryIndex, scrub
 
 TITLE_LEN = 60
@@ -50,6 +51,14 @@ class TitleIn(BaseModel):
 class ConfirmIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: str
+
+
+class CopyRecentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dir: str = Field(..., max_length=4096)
+    from_sid: str
+    subdir: Literal["outbox", "attachments"]
+    name: str = Field(..., max_length=255)
 
 
 def chat_root() -> Path:
@@ -287,6 +296,117 @@ def build_router(history: HistoryIndex) -> APIRouter:
         if not needle:
             return {"chats": [], "truncated": False}
         return await asyncio.to_thread(search)
+
+    @r.get("/api/chats/recent-files")
+    async def chat_recent_files(limit: int = Query(24)):
+        clamped = max(1, min(60, limit))
+        try:
+            live, _ = await live_sessions()
+        except tmuxctl.TmuxError as e:
+            raise _tm(e)
+        titles = await asyncio.to_thread(load_titles)
+        temp_id = temporary.sid()
+        hist_items = await asyncio.to_thread(history.items)
+        records = await asyncio.to_thread(chat_lifecycle.load)
+
+        def collect():
+            candidates: list[tuple[str, str, str]] = []
+            seen_sids: set[str] = set()
+            temp_record = records.get(temp_id, {})
+            temp_live = live.get(temp_id)
+            temp_cwd = (temp_live or {}).get("path") or temp_record.get("cwd") or ""
+            if temp_cwd:
+                candidates.append((temp_id, temp_cwd, temporary.TITLE))
+                seen_sids.add(temp_id)
+            for it in hist_items[:MAX_LIST]:
+                sid = it["id"]
+                if sid in seen_sids:
+                    continue
+                seen_sids.add(sid)
+                s = live.get(sid)
+                cwd = (s or {}).get("path") or it.get("cwd") or ""
+                if cwd:
+                    title = titles.get(sid) or short(it.get("preview", "")) or "New chat"
+                    candidates.append((sid, cwd, title))
+            for sid, s in live.items():
+                if sid in seen_sids:
+                    continue
+                seen_sids.add(sid)
+                cwd = s.get("path") or ""
+                if cwd:
+                    title = titles.get(sid) or (s["title"] if s["title"] != s["name"] else "New chat")
+                    candidates.append((sid, cwd, title))
+            for sid, record in records.items():
+                if sid in seen_sids:
+                    continue
+                cwd = record.get("cwd") or ""
+                if cwd and "/education-ai" not in cwd:
+                    seen_sids.add(sid)
+                    candidates.append((sid, cwd, titles.get(sid) or "New chat"))
+
+            seen_files: set[tuple[str, str, str]] = set()
+            seen_dirs: set[str] = set()
+            out: list[dict] = []
+            for sid, cwd, title in candidates:
+                folder = outbox.chat_folder(cwd)
+                if folder is None or not folder.is_dir():
+                    continue
+                real_dir = os.path.realpath(folder)
+                if real_dir in seen_dirs:
+                    continue
+                seen_dirs.add(real_dir)
+                for subdir in (outbox.ATTACHMENTS, outbox.NAME):
+                    for f in outbox.listing(folder, subdir):
+                        key = (real_dir, subdir, f["name"])
+                        if key in seen_files:
+                            continue
+                        seen_files.add(key)
+                        out.append({
+                            "sid": sid,
+                            "subdir": subdir,
+                            "name": f["name"],
+                            "size": f["size"],
+                            "mtime": f["mtime"],
+                            "preview": f["preview"],
+                            "chat_title": title,
+                        })
+            out.sort(key=lambda item: (-item["mtime"], item["name"]))
+            return {"files": out[:clamped]}
+
+        return await asyncio.to_thread(collect)
+
+    @r.post("/api/chats/recent-files/copy", status_code=201)
+    async def copy_recent_file(body: CopyRecentIn):
+        src_folder = await chat_outbox_folder(body.from_sid)
+
+        def do_copy():
+            src_fd, size, _ = outbox.open_file_stat(src_folder, body.name, body.subdir)
+            with os.fdopen(src_fd, "rb") as src:
+                part, safe, dst_fd = uploads.begin(body.dir, body.name, config.PORTAL_ROOTS)
+                done = False
+                try:
+                    with os.fdopen(dst_fd, "wb") as dst:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            dst.write(chunk)
+                    result = uploads.finish(part, safe, size)
+                    done = True
+                    return result
+                finally:
+                    if not done:
+                        try:
+                            os.unlink(part)
+                        except OSError:
+                            pass
+
+        try:
+            return await asyncio.to_thread(do_copy)
+        except (outbox.OutboxError, uploads.UploadError) as e:
+            raise HTTPException(e.status, e.detail)
+        except OSError:
+            raise HTTPException(503, "Could not copy the file")
 
     @r.post("/api/chats", status_code=201)
     async def chat_new(body: NewIn):
