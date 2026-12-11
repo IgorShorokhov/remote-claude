@@ -128,7 +128,7 @@ EOTS
 }
 
 (portal_proxy) {
-	@notview expression `!(path_regexp('^/api/chats/[^/]+/outbox/[^/]+$') && {http.request.uri.query.view} == '1')`
+	@notview expression `!(path_regexp('^/api/chats/[^/]+/(?:outbox|attachments)/[^/]+$') && {http.request.uri.query.view} == '1')`
 	header @notview {
 		defer
 		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-t3WeZ9yWu7eTPW2YlzW8RLKpokXlv2T+DmXtl+pUYD0='; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://{args[0]}; frame-src 'self'; frame-ancestors 'self' vscode-webview: vscode-file:; object-src 'none'; base-uri 'none'"
@@ -787,6 +787,8 @@ EOT
   SID_T=2f3c1d2e-aaaa-4bbb-8ccc-123456789abc
   out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/api/chats/$SID_T/outbox/a.html?view=1")
   total=$((total+1)); echo "$out" | tr -d '\r' | grep -i '^content-security-policy:' | grep -qi "^content-security-policy: frame-ancestors 'none'$" || { fails=$((fails+1)); echo "ОШИБКА: просмотр файла outbox не сохранил CSP приложения"; }
+  out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/api/chats/$SID_T/attachments/a.html?view=1")
+  total=$((total+1)); echo "$out" | tr -d '\r' | grep -i '^content-security-policy:' | grep -qi "^content-security-policy: frame-ancestors 'none'$" || { fails=$((fails+1)); echo "ОШИБКА: просмотр файла attachments не сохранил CSP приложения"; }
   out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/api/chats/$SID_T/outbox/a.html")
   total=$((total+1)); echo "$out" | grep -i '^content-security-policy:' | grep -qi "vscode-webview" || { fails=$((fails+1)); echo "ОШИБКА: скачивание из outbox не получило CSP портала"; }
   out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/api/chats/$SID_T/outbox?view=1")

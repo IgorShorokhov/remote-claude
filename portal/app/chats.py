@@ -8,7 +8,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard
@@ -421,32 +421,106 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise HTTPException(404, "no such chat")
         return outbox.chat_folder((live.get(sid) or {}).get("path") or (item or {}).get("cwd"))
 
-    @r.get("/api/chats/{sid}/outbox")
-    async def chat_outbox(sid: str):
-        folder = await chat_outbox_folder(sid)
-        return {"id": sid, "limit": outbox.MAX_BYTES, "files": await asyncio.to_thread(outbox.listing, folder)}
-
-    @r.get("/api/chats/{sid}/outbox/{name}")
-    async def chat_outbox_file(request: Request, sid: str, name: str, view: str | None = None, scripts: str | None = None):
-        # Caddy keeps this route's own sandbox policy only when it sees exactly view=1. A repeated parameter reads differently there
-        # and here, and would let a file from the chat open under the portal's policy: refuse it.
-        if len(request.query_params.getlist("view")) > 1 or len(request.query_params.getlist("scripts")) > 1:
-            raise HTTPException(400, "Repeated query parameter")
+    async def serve_chat_file(
+        request: Request,
+        sid: str,
+        name: str,
+        subdir: str,
+        view: str | None,
+        scripts: str | None,
+        extract: str | None,
+        page: int | None,
+    ):
+        # Caddy keeps this route's own sandbox policy only when it sees exactly view=1. Repeated parameters read differently there
+        # and here, and would let a file from the chat open under the portal's policy: refuse them.
+        for key in ("view", "scripts", "extract", "page"):
+            if len(request.query_params.getlist(key)) > 1:
+                raise HTTPException(400, "Repeated query parameter")
         folder = await chat_outbox_folder(sid)
         previewing = view == "1"
-        if previewing and not outbox.preview_kind(name):
+        pkind = outbox.preview_kind(name)
+        if previewing and not pkind:
             raise HTTPException(415, "No preview for this file type")
         try:
-            fd, size = await asyncio.to_thread(outbox.open_file, folder, name)
+            fd, size, mtime_ns = await asyncio.to_thread(outbox.open_file_stat, folder, name, subdir)
         except outbox.OutboxError as e:
             raise HTTPException(e.status, e.detail)
         if not previewing:
             return StreamingResponse(outbox.stream(fd, size), media_type=outbox.media_type(name), headers=outbox.headers(name, size))
-        if outbox.preview_kind(name) == "text" and size > outbox.PREVIEW_TEXT_MAX:
+        if extract == "1":
+            if pkind == "pdf":
+                meta = await asyncio.to_thread(outbox.pdf_meta, fd, size)
+                return meta
+            if pkind == "extract":
+                try:
+                    return await asyncio.to_thread(outbox.extract_preview, fd, name, size)
+                except outbox.OutboxError as e:
+                    raise HTTPException(e.status, e.detail)
+            os.close(fd)
+            raise HTTPException(415, "No structured preview for this file type")
+        if page is not None:
+            if pkind != "pdf":
+                os.close(fd)
+                raise HTTPException(415, "Page preview is only available for PDF files")
+            etag = outbox.make_etag(size, mtime_ns, f"p{page}")
+            if outbox.etag_matches(request.headers.get("if-none-match"), etag):
+                os.close(fd)
+                return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=0, must-revalidate"})
+            try:
+                png = await asyncio.to_thread(outbox.pdf_page_png, fd, size, page)
+            except outbox.OutboxError as e:
+                raise HTTPException(e.status, e.detail)
+            hdrs = outbox.preview_headers(f"{name}.png", len(png), etag=etag)
+            return Response(content=png, media_type="image/png", headers=hdrs)
+        if pkind == "extract":
+            os.close(fd)
+            raise HTTPException(415, "Use extract=1 to preview this file type")
+        if pkind in ("text", "table") and size > outbox.PREVIEW_TEXT_MAX:
             os.close(fd)
             raise HTTPException(413, "File is too large to preview; download it instead")
-        return StreamingResponse(outbox.stream(fd, size), media_type=outbox.preview_media_type(name),
-                                 headers=outbox.preview_headers(name, size, scripts == "1"))
+        variant = "s" if (pkind == "html" and scripts == "1") else ""
+        etag = outbox.make_etag(size, mtime_ns, variant)
+        range_hdr = request.headers.get("range")
+        if range_hdr and pkind in ("audio", "video", "pdf", "image"):
+            span = outbox.parse_range(range_hdr, size)
+            if span is None:
+                os.close(fd)
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            start, end = span
+            length = end - start + 1
+            hdrs = outbox.preview_headers(name, length, scripts == "1", etag=etag, accept_ranges=True)
+            hdrs["Content-Range"] = f"bytes {start}-{end}/{size}"
+            return StreamingResponse(outbox.stream_range(fd, start, length), status_code=206,
+                                     media_type=outbox.preview_media_type(name), headers=hdrs)
+        if outbox.etag_matches(request.headers.get("if-none-match"), etag):
+            os.close(fd)
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=0, must-revalidate"})
+        hdrs = outbox.preview_headers(name, size, scripts == "1", etag=etag, accept_ranges=(pkind in ("audio", "video", "pdf", "image")))
+        return StreamingResponse(outbox.stream(fd, size), media_type=outbox.preview_media_type(name), headers=hdrs)
+
+    @r.get("/api/chats/{sid}/outbox")
+    async def chat_outbox(sid: str):
+        folder = await chat_outbox_folder(sid)
+        return {"id": sid, "limit": outbox.MAX_BYTES, "files": await asyncio.to_thread(outbox.listing, folder, outbox.NAME)}
+
+    @r.get("/api/chats/{sid}/outbox/{name}")
+    async def chat_outbox_file(
+        request: Request, sid: str, name: str,
+        view: str | None = None, scripts: str | None = None, extract: str | None = None, page: int | None = None,
+    ):
+        return await serve_chat_file(request, sid, name, outbox.NAME, view, scripts, extract, page)
+
+    @r.get("/api/chats/{sid}/attachments")
+    async def chat_attachments(sid: str):
+        folder = await chat_outbox_folder(sid)
+        return {"id": sid, "limit": outbox.MAX_BYTES, "files": await asyncio.to_thread(outbox.listing, folder, outbox.ATTACHMENTS)}
+
+    @r.get("/api/chats/{sid}/attachments/{name}")
+    async def chat_attachment_file(
+        request: Request, sid: str, name: str,
+        view: str | None = None, scripts: str | None = None, extract: str | None = None, page: int | None = None,
+    ):
+        return await serve_chat_file(request, sid, name, outbox.ATTACHMENTS, view, scripts, extract, page)
 
     @r.post("/api/chats/{sid}/open")
     async def chat_open(sid: str, body: OpenIn):
