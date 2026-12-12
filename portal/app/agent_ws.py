@@ -27,7 +27,7 @@ def valid_text(text):
 
 def state_event(chat):
     return {"type": "agent_state", "sid": chat.session_id or chat.meta.get("sid"), "status": chat.status(), "alive": chat.alive,
-            "prompt": bool(chat.requests)}
+            "prompt": bool(chat.requests), "compacting": bool(chat.compacting)}
 
 
 async def bridge(ws: WebSocket, name: str) -> None:

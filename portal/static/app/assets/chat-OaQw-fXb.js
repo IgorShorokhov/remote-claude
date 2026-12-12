@@ -1,0 +1,1 @@
+import{t as e}from"./DesktopScreen-BoadzVUT.js";import{h as t}from"./index-33gWEnlL.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`chat`,tab:t,active:r})}export{r as default};

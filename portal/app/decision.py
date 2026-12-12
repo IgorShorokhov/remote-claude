@@ -62,11 +62,16 @@ QUESTIONS = {
 GUEST_EFFORT_OPTIONS = {k: EFFORT_OPTIONS[k] for k in models.GUEST_EFFORTS}
 GUEST_QUESTIONS = {
     'effort': {'type': 'choice', 'criteria': GUEST_EFFORT_OPTIONS, 'instructions': QUESTIONS['effort']['instructions']},
+    'strategy': QUESTIONS['strategy'],
 }
 QUESTIONS_WITH_MODEL = {
     **QUESTIONS,
     'model': {'type': 'choice', 'criteria': MODEL_OPTIONS,
               'instructions': 'Should this request use Sonnet (everyday/fast) or Opus (hard architecture/reasoning)?'},
+}
+GUEST_QUESTIONS_WITH_MODEL = {
+    **GUEST_QUESTIONS,
+    'model': QUESTIONS_WITH_MODEL['model'],
 }
 TOPIC_SHIFT_QUESTIONS = {
     'shift': {'type': 'choice', 'criteria': SHIFT_OPTIONS,
@@ -216,13 +221,13 @@ def _full(alias: str) -> str:
 def pick(text: str, allowed: bool = True, is_guest: bool | None = None) -> dict:
     """{'model': full model id, 'effort': low..max, 'source': 'decision' or 'default', 'strategy': direct/subagents/workflow}. Never raises."""
     guest = models.is_guest() if is_guest is None else bool(is_guest)
-    configured = FALLBACK_MODEL if guest else auto_model()
+    configured = auto_model()
     alias = FALLBACK_MODEL if configured == AUTO else configured
     effort, strategy, source = FALLBACK_EFFORT, FALLBACK_STRATEGY, 'default'
     text = (text or '').strip()[:TEXT_LIMIT]
     key = read_key() if allowed and text else None
     if key:
-        questions = GUEST_QUESTIONS if guest else (QUESTIONS_WITH_MODEL if configured == AUTO else QUESTIONS)
+        questions = (GUEST_QUESTIONS_WITH_MODEL if configured == AUTO else GUEST_QUESTIONS) if guest else (QUESTIONS_WITH_MODEL if configured == AUTO else QUESTIONS)
         try:
             answers = call(key, INTRO + text, questions)
         except DecisionError as error:
@@ -232,15 +237,14 @@ def pick(text: str, allowed: bool = True, is_guest: bool | None = None) -> dict:
             chosen_effort = _answer(answers, 'effort', effort_opts)
             if chosen_effort:
                 effort, source = chosen_effort, 'decision'
-            if not guest:
-                chosen_strategy = _answer(answers, 'strategy', STRATEGY_OPTIONS)
-                if chosen_strategy:
-                    strategy = chosen_strategy
-                if configured == AUTO:
-                    chosen_model = _answer(answers, 'model', MODEL_OPTIONS)
-                    if chosen_model:
-                        alias = chosen_model
-                        source = 'decision'
+            chosen_strategy = _answer(answers, 'strategy', STRATEGY_OPTIONS)
+            if chosen_strategy:
+                strategy = chosen_strategy
+            if configured == AUTO:
+                chosen_model = _answer(answers, 'model', MODEL_OPTIONS)
+                if chosen_model:
+                    alias = chosen_model
+                    source = 'decision'
     return {'model': _full(alias), 'effort': effort, 'source': source, 'strategy': strategy}
 
 

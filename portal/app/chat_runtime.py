@@ -33,10 +33,8 @@ async def touch(name):
 
 TAIL = 256 * 1024
 COMPACT_TOKENS = 80_000
-GUEST_COMPACT_TOKENS = 50_000
-COMPACT_IDLE = 2700
-GUEST_COMPACT_IDLE = 1500
-CACHE_HOT_WINDOW = 3300
+COMPACT_IDLE = 55 * 60
+CACHE_HOT_WINDOW = 58 * 60
 _compact_tried: dict[str, str] = {}
 
 
@@ -74,8 +72,7 @@ def compaction_due(sid):
     if path is None:
         return None
     tokens, marker = transcript.context_tokens(path)
-    threshold = COMPACT_TOKENS if users.is_primary() else GUEST_COMPACT_TOKENS
-    if tokens <= threshold or _compact_tried.get(sid) == marker:
+    if tokens <= COMPACT_TOKENS or _compact_tried.get(sid) == marker:
         return None
     return marker
 
@@ -222,13 +219,15 @@ async def expire(item, sid, occupied):
     idle = now - last
     limit = await asyncio.to_thread(prefs.idle_seconds)
     hot = idle <= CACHE_HOT_WINDOW
-    compact_idle = COMPACT_IDLE if users.is_primary() else GUEST_COMPACT_IDLE
-    want_compact = hot and (idle > compact_idle or (limit is not None and idle > limit))
-    marker = await asyncio.to_thread(compaction_due, sid) if want_compact else None
+    quiet = hot and idle > (COMPACT_IDLE if limit is None else min(limit, COMPACT_IDLE))
+    marker = await asyncio.to_thread(compaction_due, sid) if quiet else None
     if marker is not None:
-        _compact_tried[sid] = marker
-        if await start_compaction(name):
-            return
+        if idle > COMPACT_IDLE:
+            _compact_tried[sid] = marker
+            if await start_compaction(name):
+                return
+        elif limit is not None and idle > limit:
+            return  # keep a big hot chat awake until 55m compaction instead of sleeping uncompacted
     if limit is None or idle <= limit:
         return
     if before != await asyncio.to_thread(file_stamp, sid):

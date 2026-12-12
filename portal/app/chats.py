@@ -466,7 +466,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     model = decision.AUTO
                 else:
                     if not models.allowed_for_user(body.model):
-                        raise HTTPException(403, 'Only Sonnet and Haiku models are available on this account')
+                        raise HTTPException(403, 'Fable models are only available to the portal owner')
                     model = await asyncio.to_thread(models.validate, body.model)
                 previous = await asyncio.to_thread(chat_models.snapshot, sid, records)
                 # Effort belongs to the chat, not to a model family: it stays when the model changes, and Auto chooses its own.
@@ -696,7 +696,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 else:
                     if models.is_guest() and not models.allowed_for_user(choice):
                         if body.model not in (None, 'default'):
-                            raise HTTPException(403, 'Only Sonnet and Haiku models are available on this account')
+                            raise HTTPException(403, 'Fable models are only available to the portal owner')
                         choice = models.clamp_model_for_user(choice)
                     model = await asyncio.to_thread(models.validate, choice)
                 if sid in live:

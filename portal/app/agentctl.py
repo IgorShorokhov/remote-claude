@@ -13,7 +13,7 @@ import time
 import uuid
 from collections import deque
 
-from . import config, models, notify, users
+from . import config, models, notify, transcript, users
 from .errors import TmuxError
 from .tasks import keep
 
@@ -29,6 +29,20 @@ MESSAGE_ID = re.compile(r"<portal-message-id>([0-9a-fA-F-]{8,64})</portal-messag
 INPUT_SHOWN = 6000
 RATE_KINDS = {"five_hour": "five_hour", "seven_day": "seven_day"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+COMPACT_SWITCH_TOKENS = 20_000
+COMPACT_SWITCH_TIMEOUT = 90.0
+CACHE_HOT_WINDOW = 58 * 60
+
+
+def _model_rank(model_id: str | None) -> int:
+    canon = (models.canonical(model_id) or "").lower() if model_id else ""
+    if "fable" in canon or "mythos" in canon:
+        return 4
+    if "opus" in canon:
+        return 3
+    if "haiku" in canon:
+        return 1
+    return 2
 
 
 def mode() -> str:
@@ -82,6 +96,8 @@ class Chat:
         self.loading = False
         self.live_after = 0
         self.compacted = False
+        self._turn_done = asyncio.Event()
+        self._turn_done.set()
 
     # --- reading the line log -------------------------------------------------------------------------------------------------
     def apply(self, seq, d, line):
@@ -149,11 +165,14 @@ class Chat:
                 self.ready = True
             elif sub == "status":
                 status = message.get("status")
+                was_compacting = self.compacting
                 self.compacting = status == "compacting"
                 if status in ("requesting", "compacting"):
                     self.busy = True
                     # Claude writes the user's message to the history just before it asks the model: tell the page to look.
                     self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
+                if self.compacting != was_compacting:
+                    self.emit({"type": "agent_state", "sid": self.session_id})
             elif sub == "compact_boundary":
                 self.compacted = True
                 self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
@@ -173,6 +192,9 @@ class Chat:
                 self.call_user("The answer is ready" if not message.get("is_error") else "Claude stopped with an error")
             self.busy = False
             self.compacting = False
+            done = getattr(self, "_turn_done", None)
+            if done is not None:
+                done.set()
             self.blocks.clear()
             self.last_activity = time.time()
             self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
@@ -216,6 +238,9 @@ class Chat:
         self.code = code
         self.busy = False
         self.compacting = False
+        done = getattr(self, "_turn_done", None)
+        if done is not None:
+            done.set()
         self.requests.clear()
         for future in self.futures.values():
             if not future.done():
@@ -289,12 +314,17 @@ class Chat:
     async def say(self, text):
         if self.requests:
             raise TmuxError(409, "Claude is waiting for your answer to a question")
+        done = getattr(self, "_turn_done", None)
+        if done is not None:
+            done.clear()
         self.busy = True
         self.last_activity = time.time()
         try:
             await self.send_line({"type": "user", "message": {"role": "user", "content": text}})
         except TmuxError:
             self.busy = False
+            if done is not None:
+                done.set()
             raise
         await self.touch()
         # The page confirms delivery by finding the message in the saved history; do not leave that to the first reply.
@@ -406,6 +436,37 @@ class Chat:
         effort = self.meta.get("effort") or None
         return models.filter_menu_for_user({"models": rows, "selected": chosen, "checked": chosen, "effort": effort, "total": len(rows), "source": "claude_agent"})
 
+    def _should_compact_before_switch(self, current: str | None, target: str | None) -> bool:
+        if not current or not target or current == target:
+            return False
+        sid = getattr(self, "session_id", None) or self.meta.get("sid")
+        path = transcript.locate(config.HISTORY_DIR, sid) if sid else None
+        if path is None:
+            return False
+        tokens, _ = transcript.context_tokens(path)
+        if tokens <= COMPACT_SWITCH_TOKENS:
+            return False
+        hot = (time.time() - getattr(self, "last_activity", 0.0)) <= CACHE_HOT_WINDOW
+        return hot or _model_rank(target) > _model_rank(current)
+
+    async def compact_and_wait(self, instructions="", timeout: float = COMPACT_SWITCH_TIMEOUT) -> bool:
+        done = getattr(self, "_turn_done", None)
+        if done is None:
+            done = self._turn_done = asyncio.Event()
+            done.set()
+        await self.compact(instructions)
+        try:
+            await asyncio.wait_for(done.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            log.warning("Pre-switch compaction timed out after %.1fs", timeout)
+            self.compacting = False
+            self.busy = False
+            done.set()
+            if getattr(self, "subs", None) is not None:
+                self.emit({"type": "agent_state", "sid": getattr(self, "session_id", None)})
+            return False
+
     async def operate(self, model=None, effort=None):
         if self.working:
             busy = TmuxError(409, "Claude must be idle")
@@ -416,11 +477,20 @@ class Chat:
         allowed_efforts = models.efforts_for_user(target)
         if effort is not None and allowed_efforts and effort not in allowed_efforts:
             raise TmuxError(400, f"{models.label(target)} does not take the {effort} effort level")
-        if model is not None:
+        current_raw = self.meta.get("model") or self.current_model
+        current_canon = models.canonical(current_raw) if current_raw not in (None, "default") else None
+        target_canon = models.canonical(model) if model not in (None, "default") else None
+        model_changed = model is not None and (current_canon is None or target_canon != current_canon)
+        compacted = False
+        if model_changed:
+            if current_canon and target_canon and await asyncio.to_thread(self._should_compact_before_switch, current_canon, target_canon):
+                compacted = await self.compact_and_wait()
             await self.request("set_model", model=model)
             self.meta["model"] = model
             self.meta["model_state"] = "cli_confirmed"
             self.current_model = model
+        elif model is not None:
+            self.meta["model_state"] = "cli_confirmed"
         if effort is not None:
             await self.request("apply_flag_settings", settings={"effortLevel": effort})
             self.meta["effort"] = effort
@@ -429,12 +499,24 @@ class Chat:
         await self.hub.call({"op": "meta", "name": self.name, "meta": {k: self.meta.get(k, "") for k in ("model", "effort", "model_state")}})
         data = self.menu()
         label = next((r["label"] for r in data["models"] if r["id"] == data["selected"]), data["selected"])
-        return {**data, "model": model or data["selected"], "model_state": "cli_confirmed", "cli_model": label}
+        return {**data, "model": model or data["selected"], "model_state": "cli_confirmed", "cli_model": label, "compacted": compacted}
 
     async def compact(self, instructions=""):
         if self.working:
             raise TmuxError(409, "Claude must be idle")
-        await self.say("/compact" + (" " + instructions if instructions else ""))
+        self.compacting = True
+        self.busy = True
+        sid = getattr(self, "session_id", None)
+        if getattr(self, "subs", None) is not None:
+            self.emit({"type": "agent_state", "sid": sid})
+        try:
+            await self.say("/compact" + (" " + instructions if instructions else ""))
+        except Exception:
+            self.compacting = False
+            self.busy = False
+            if getattr(self, "subs", None) is not None:
+                self.emit({"type": "agent_state", "sid": sid})
+            raise
 
     async def load_models(self):
         if self.loading:

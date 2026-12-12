@@ -1,7 +1,7 @@
-"""Prepaid usage limit per account (decision 274): the owner adds dollars of API-price equivalent, replies of that account use them up.
+"""Prepaid usage limit per account (decisions 274, 296): the owner grants a percentage of the Weekly subscription limit, and replies spend it.
 
 An account without an entry is not limited and sees nothing about limits. Every charged reply is kept in the ledger itself, so deleting a
-chat does not give the money back. The limit stops new messages; a turn already running finishes and may take the balance below zero.
+chat does not give the allowance back. The limit stops new messages; a turn already running finishes and may take the balance below zero.
 """
 import asyncio
 import contextlib
@@ -13,7 +13,7 @@ import time
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import accounts, ownership, usage_stats, users
+from . import accounts, ownership, usage, usage_stats, users
 from .usage_pricing import api_cost
 
 SPENT = "Your limit is used up. Ask the portal owner to add more."
@@ -21,6 +21,9 @@ NO_RUSTVY = "Rustvy is not available on a limited account"
 FALLBACK_MODEL = "claude-opus-5-5"
 SYNC_EVERY = 30.0
 KEPT_GRANTS = 50
+DEFAULT_USD_PER_100PCT = 170.0
+MIN_CALIBRATION_USED = 5
+WEEK_SECONDS = 7 * 86400
 _lock = threading.RLock()
 log = logging.getLogger("portal.limits")
 
@@ -29,32 +32,98 @@ def path():
     return accounts.folder() / "limits.json"
 
 
-def _load() -> dict:
+def _load_doc() -> dict:
     data = accounts.read_json(path(), {})
-    found = data.get("accounts") if isinstance(data, dict) else None
-    return found if isinstance(found, dict) else {}
+    if not isinstance(data, dict):
+        return {"accounts": {}, "calibration": None}
+    found = data.get("accounts")
+    cal = data.get("calibration")
+    return {
+        "accounts": found if isinstance(found, dict) else {},
+        "calibration": cal if isinstance(cal, dict) else None,
+    }
 
 
-def _save(entries: dict) -> None:
-    accounts.write_json(path(), {"accounts": entries})
+def _load() -> dict:
+    return _load_doc()["accounts"]
+
+
+def _save_doc(entries: dict, calibration: dict | None) -> None:
+    accounts.write_json(path(), {"unit": "percent", "calibration": calibration, "accounts": entries})
+
+
+def _valid_calibration(cal: dict | None) -> bool:
+    if not isinstance(cal, dict):
+        return False
+    rate = cal.get("usd_per_100pct")
+    return isinstance(rate, (int, float)) and not isinstance(rate, bool) and math.isfinite(rate) and rate > 0
+
+
+def _weekly_usd(now: float, start: float, recs: dict) -> float:
+    total = 0.0
+    for record in recs.values():
+        if start <= record.when <= now:
+            cost = api_cost(record.model, record.tokens)
+            if cost is not None:
+                total += cost
+    for _, when, _, cost, _ in usage_stats.general_replies(now):
+        if start <= when <= now and cost is not None:
+            total += cost
+    return total
+
+
+def calibrate(now: float | None = None, recs: dict | None = None, previous: dict | None = None) -> dict:
+    now = time.time() if now is None else now
+    best = usage.freshest()
+    if best is not None:
+        rows = usage.settle(best[0], now)
+        weekly = next((r for r in rows if r.get("label") == "Weekly"), None)
+        if weekly and not weekly.get("expired"):
+            resets_at = weekly.get("resets_at")
+            used = weekly.get("used")
+            if (isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool)
+                    and now < resets_at <= now + WEEK_SECONDS
+                    and isinstance(used, (int, float)) and not isinstance(used, bool) and used >= MIN_CALIBRATION_USED):
+                start = resets_at - WEEK_SECONDS
+                all_recs = usage_stats.records(now) if recs is None else recs
+                total_usd = _weekly_usd(now, start, all_recs)
+                if total_usd > 0:
+                    rate = round(max(10.0, min(10000.0, total_usd / (used / 100.0))), 2)
+                    return {"usd_per_100pct": rate, "updated_at": int(now), "source": "weekly",
+                            "weekly_used": used, "weekly_usd": round(total_usd, 2)}
+    if _valid_calibration(previous):
+        return dict(previous)
+    return {"usd_per_100pct": DEFAULT_USD_PER_100PCT, "updated_at": None, "source": "default"}
+
+
+def current_calibration(now: float | None = None) -> dict:
+    return calibrate(now, previous=_load_doc().get("calibration"))
+
+
+def usd_to_pct(cost_usd: float, cal: dict | None = None) -> float:
+    rate = cal.get("usd_per_100pct") if _valid_calibration(cal) else DEFAULT_USD_PER_100PCT
+    return (cost_usd / rate) * 100.0
 
 
 def _view(entry: dict) -> dict:
-    spent = entry["settled"] + sum(cost for _, cost in entry["charged"].values())
-    return {"granted": round(entry["granted"], 2), "spent": round(spent, 4), "left": round(entry["granted"] - spent, 4),
-            "since": entry["since"], "grants": entry["grants"]}
+    spent = entry["settled"] + sum(pct for _, pct in entry["charged"].values())
+    return {"unit": "percent", "granted": round(entry["granted"], 2), "spent": round(spent, 2),
+            "left": round(entry["granted"] - spent, 2), "since": entry["since"], "grants": entry["grants"]}
 
 
 def sync(now=None) -> dict:
-    """Charge the new replies of limited accounts and return the ledger."""
+    """Charge the new replies of limited accounts in % of the Weekly limit and return the ledger."""
     with _lock:
-        entries = _load()
+        doc = _load_doc()
+        entries = doc["accounts"]
         if not entries:
             return entries
         now = time.time() if now is None else now
         oldest = now - usage_stats.KEEP
-        changed = False
-        for key, record in usage_stats.records(now).items():
+        recs = usage_stats.records(now)
+        cal = calibrate(now, recs, doc["calibration"])
+        changed = cal != doc["calibration"]
+        for key, record in recs.items():
             if not oldest <= record.when <= now:
                 continue
             entry = entries.get(ownership.recorded(record.sid) or users.primary_id())
@@ -63,16 +132,17 @@ def sync(now=None) -> dict:
             cost = api_cost(record.model, record.tokens)
             if cost is None:
                 cost = api_cost(FALLBACK_MODEL, record.tokens) or 0
+            pct = usd_to_pct(cost, cal)
             known = entry["charged"].get(key)
-            if known is None or cost > known[1]:
-                entry["charged"][key] = [record.when, cost]
+            if known is None or pct > known[1]:
+                entry["charged"][key] = [record.when, pct]
                 changed = True
         for entry in entries.values():
             for key in [k for k, (when, _) in entry["charged"].items() if when < oldest]:
                 entry["settled"] += entry["charged"].pop(key)[1]
                 changed = True
         if changed:
-            _save(entries)
+            _save_doc(entries, cal)
         return entries
 
 
@@ -115,27 +185,30 @@ def refuse_unmetered() -> None:
         raise HTTPException(403, NO_RUSTVY)
 
 
-def add(uid: str, usd: float, now=None) -> dict:
+def add(uid: str, pct: float, now=None) -> dict:
     now = time.time() if now is None else now
     with _lock:
+        doc = _load_doc()
         entries = sync(now)
+        cal = doc["calibration"] if _valid_calibration(doc["calibration"]) else calibrate(now, previous=doc["calibration"])
         entry = entries.get(uid)
         if entry is None:
-            if usd <= 0:
+            if pct <= 0:
                 raise HTTPException(400, "A new limit needs an amount above zero")
             entry = entries[uid] = {"granted": 0.0, "since": now, "settled": 0.0, "charged": {}, "grants": []}
-        entry["granted"] = max(0.0, entry["granted"] + usd)
-        entry["grants"] = [*entry["grants"], {"at": int(now), "usd": usd}][-KEPT_GRANTS:]
-        _save(entries)
+        entry["granted"] = max(0.0, entry["granted"] + pct)
+        entry["grants"] = [*entry["grants"], {"at": int(now), "pct": pct}][-KEPT_GRANTS:]
+        _save_doc(entries, cal)
         return _view(entry)
 
 
 def remove(uid: str) -> bool:
     with _lock:
-        entries = _load()
+        doc = _load_doc()
+        entries = doc["accounts"]
         if entries.pop(uid, None) is None:
             return False
-        _save(entries)
+        _save_doc(entries, doc["calibration"])
         return True
 
 
@@ -158,7 +231,7 @@ async def lifespan():
 
 class Amount(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    usd: float = Field(ge=-10000, le=10000, allow_inf_nan=False)
+    pct: float = Field(ge=-10000, le=10000, allow_inf_nan=False)
 
 
 def build_router(roles) -> APIRouter:
@@ -181,15 +254,16 @@ def build_router(roles) -> APIRouter:
     def listing():
         entries = sync()
         return {"accounts": [{"email": email, "limit": _view(entries[uid]) if uid in entries else None}
-                             for email, uid in sorted(members().items())]}
+                             for email, uid in sorted(members().items())],
+                "calibration": current_calibration()}
 
     @router.post("/api/access/limits/{email}")
     def grant(email: str, body: Amount, request: Request):
-        usd = round(body.usd, 2)
-        if not usd or not math.isfinite(usd):
+        pct = round(body.pct, 2)
+        if not pct or not math.isfinite(pct):
             raise HTTPException(400, "Enter an amount")
-        result = add(account_of(email), usd)
-        accounts.note(request.scope["portal"]["email"], email.strip().lower(), f"limit {usd:+.2f} $")
+        result = add(account_of(email), pct)
+        accounts.note(request.scope["portal"]["email"], email.strip().lower(), f"limit {pct:+.2f}%")
         return {"limit": result}
 
     @router.delete("/api/access/limits/{email}")

@@ -8,7 +8,7 @@ import uuid
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, prompts, users
+from . import config, prompts
 
 log = logging.getLogger(__name__)
 
@@ -19,8 +19,6 @@ WELCOME_FILE = "welcome.json"
 MAX_BYTES = 4096
 MIN_IDLE_MINUTES = 5
 MAX_IDLE_MINUTES = 7 * 24 * 60
-GUEST_DEFAULT_IDLE_MINUTES = 30
-GUEST_MAX_IDLE_MINUTES = 60
 DEFAULT_TEMP_TIMEOUT_MINUTES = 5
 MIN_TEMP_TIMEOUT_MINUTES = 1
 MAX_TEMP_TIMEOUT_MINUTES = 24 * 60
@@ -37,26 +35,12 @@ class TempTimeoutIn(BaseModel):
     timeout_minutes: int = Field(ge=0, le=MAX_TEMP_TIMEOUT_MINUTES)
 
 
-def max_idle_minutes() -> int:
-    return MAX_IDLE_MINUTES if users.is_primary() else GUEST_MAX_IDLE_MINUTES
-
-
-def allow_never() -> bool:
-    return users.is_primary()
-
-
 def default_minutes() -> int:
-    if not users.is_primary():
-        return GUEST_DEFAULT_IDLE_MINUTES
-    return min(MAX_IDLE_MINUTES, max(MIN_IDLE_MINUTES, config.CHAT_IDLE_SECONDS // 60))
+    return max(1, config.CHAT_IDLE_SECONDS // 60)
 
 
 def valid(minutes) -> bool:
-    if not isinstance(minutes, int) or isinstance(minutes, bool):
-        return False
-    if minutes == NEVER:
-        return allow_never()
-    return MIN_IDLE_MINUTES <= minutes <= max_idle_minutes()
+    return isinstance(minutes, int) and not isinstance(minutes, bool) and (minutes == NEVER or MIN_IDLE_MINUTES <= minutes <= MAX_IDLE_MINUTES)
 
 
 def valid_temp_timeout(minutes) -> bool:
@@ -112,23 +96,20 @@ def idle_minutes() -> int:
 
 
 def idle_seconds() -> float | None:
-    """None means never put this account's chats to sleep. Guests default to 30 min; owner falls back to server default."""
-    fallback = config.CHAT_IDLE_SECONDS if users.is_primary() else float(GUEST_DEFAULT_IDLE_MINUTES * 60)
+    """None means never put this account's chats to sleep. Without a saved choice the server default applies, whatever its size."""
     try:
         with prompts.store(FOLDER) as fd:
             value = _read(fd).get("idle_minutes")
     except (HTTPException, OSError):
-        return fallback
+        return config.CHAT_IDLE_SECONDS
     if not valid(value):
-        return fallback
+        return config.CHAT_IDLE_SECONDS
     return None if value == NEVER else value * 60
 
 
 def set_idle_minutes(minutes: int) -> int:
     if not valid(minutes):
-        if allow_never():
-            raise HTTPException(422, f"Use 0 (never) or {MIN_IDLE_MINUTES} to {max_idle_minutes()} minutes")
-        raise HTTPException(422, f"Use {MIN_IDLE_MINUTES} to {max_idle_minutes()} minutes")
+        raise HTTPException(422, f"Use 0 (never) or {MIN_IDLE_MINUTES} to {MAX_IDLE_MINUTES} minutes")
     with prompts.store(FOLDER) as fd:
         data = _read(fd)
         data["idle_minutes"] = minutes
@@ -164,7 +145,7 @@ def set_temp_timeout_minutes(minutes: int) -> int:
 
 
 def describe() -> dict:
-    return {"idle_minutes": idle_minutes(), "default": default_minutes(), "min": MIN_IDLE_MINUTES, "max": max_idle_minutes(), "allow_never": allow_never()}
+    return {"idle_minutes": idle_minutes(), "default": default_minutes(), "min": MIN_IDLE_MINUTES, "max": MAX_IDLE_MINUTES}
 
 
 def describe_temporary() -> dict:

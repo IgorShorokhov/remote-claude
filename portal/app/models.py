@@ -147,7 +147,7 @@ def fit_effort(model, effort) -> str:
 
 
 GUEST_EFFORTS = ('low', 'medium', 'high')
-GUEST_FAMILIES = ('sonnet', 'haiku')
+GUEST_FAMILIES = ('opus', 'sonnet', 'haiku')
 
 
 def is_guest() -> bool:
@@ -155,19 +155,18 @@ def is_guest() -> bool:
 
 
 def allowed_for_user(value: str | None) -> bool:
-    """Guests use only Sonnet and Haiku (plus default/auto placeholders); Opus and Fable stay owner-only."""
+    """Guests may use Opus, Opus Plan Mode, Sonnet, Haiku, and Auto; Fable stays owner-only."""
     if not is_guest() or value in (None, 'default', 'auto'):
         return True
     canon = canonical(value)
     if not isinstance(canon, str):
         return False
     if canon == OPUSPLAN:
-        return False
+        return True
     match = FULL_RE.fullmatch(canon)
     if match:
         return match.group(1) in GUEST_FAMILIES
-    low = canon.lower()
-    return any(f in low for f in GUEST_FAMILIES) and not any(f in low for f in ('opus', 'fable'))
+    return 'fable' not in canon.lower()
 
 
 def clamp_model_for_user(value: str | None) -> str:

@@ -202,7 +202,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         try:
             choice = (body.model if body.model not in (None, 'default') else models.DEFAULT) if body.start_claude else body.model
             if not models.allowed_for_user(choice):
-                raise HTTPException(403, "Only Sonnet and Haiku models are available on this account")
+                raise HTTPException(403, "Fable models are only available to the portal owner")
             model = await asyncio.to_thread(models.validate, choice)
             info = await fsroots.ahome_path(body.path)
             if not info["exists"]:
@@ -314,7 +314,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         if body.confirm != name or not body.confirm_idle:
             raise HTTPException(400, "Confirm Claude is idle with an empty prompt")
         if not models.allowed_for_user(body.model):
-            raise HTTPException(403, "Only Sonnet and Haiku models are available on this account")
+            raise HTTPException(403, "Fable models are only available to the portal owner")
         try:
             model = await asyncio.to_thread(models.validate, body.model)
             await tmuxctl.request_model(name, model)
@@ -362,7 +362,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise HTTPException(400, "Model required")
         if models.is_guest():
             if body.model is not None and not models.allowed_for_user(body.model):
-                raise HTTPException(403, "Only Sonnet and Haiku models are available on this account")
+                raise HTTPException(403, "Fable models are only available to the portal owner")
             if body.effort is not None and body.effort not in models.GUEST_EFFORTS:
                 raise HTTPException(403, "Effort levels above high are only available to the portal owner")
         try:
@@ -610,7 +610,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 observed = observed if observed in ("thinking", "running") else "thinking"
             elif observed in ("thinking", "running") and res["next"] == res["size"]:
                 runtime_idle = True
-            return {"bound": True, "session_id": sid, "file": True,
+            return {"bound": True, "session_id": sid, "file": True, "compacting": bool(chat.compacting),
                     "status": "stopped" if runtime_idle else observed, "runtime_idle": runtime_idle, **res}
         if observed in ("thinking", "running") and res["next"] == res["size"]:
             try:
