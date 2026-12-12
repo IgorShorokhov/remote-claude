@@ -33,7 +33,9 @@ async def touch(name):
 
 TAIL = 256 * 1024
 COMPACT_TOKENS = 80_000
+GUEST_COMPACT_TOKENS = 50_000
 COMPACT_IDLE = 2700
+GUEST_COMPACT_IDLE = 1500
 CACHE_HOT_WINDOW = 3300
 _compact_tried: dict[str, str] = {}
 
@@ -72,7 +74,8 @@ def compaction_due(sid):
     if path is None:
         return None
     tokens, marker = transcript.context_tokens(path)
-    if tokens <= COMPACT_TOKENS or _compact_tried.get(sid) == marker:
+    threshold = COMPACT_TOKENS if users.is_primary() else GUEST_COMPACT_TOKENS
+    if tokens <= threshold or _compact_tried.get(sid) == marker:
         return None
     return marker
 
@@ -172,8 +175,9 @@ async def expire_temporary(item, sid):
     if choice in (None, 'default', decision.AUTO):
         model = await asyncio.to_thread(models.validate, models.LATEST['sonnet'])
     else:
-        model = await asyncio.to_thread(models.validate, choice)
-    effort = remembered.get('effort') if remembered.get('model') == model and remembered.get('effort') in chat_models.EFFORTS else None
+        model = await asyncio.to_thread(models.validate, models.clamp_model_for_user(choice) if models.is_guest() else choice)
+    saved_effort = remembered.get('effort') if remembered.get('model') == model and remembered.get('effort') in chat_models.EFFORTS else None
+    effort = models.fit_effort_for_user(model, saved_effort) if (saved_effort and models.is_guest()) else saved_effort
     login_tag = await tmuxctl.option(name, '@portal_login')
     mail = users.email_for(users.uid())
     await tmuxctl.kill(name)
@@ -218,7 +222,8 @@ async def expire(item, sid, occupied):
     idle = now - last
     limit = await asyncio.to_thread(prefs.idle_seconds)
     hot = idle <= CACHE_HOT_WINDOW
-    want_compact = hot and (idle > COMPACT_IDLE or (limit is not None and idle > limit))
+    compact_idle = COMPACT_IDLE if users.is_primary() else GUEST_COMPACT_IDLE
+    want_compact = hot and (idle > compact_idle or (limit is not None and idle > limit))
     marker = await asyncio.to_thread(compaction_due, sid) if want_compact else None
     if marker is not None:
         _compact_tried[sid] = marker

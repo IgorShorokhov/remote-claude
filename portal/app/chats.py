@@ -465,6 +465,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
                         raise HTTPException(400, 'Auto is not available: no decision key is set')
                     model = decision.AUTO
                 else:
+                    if not models.allowed_for_user(body.model):
+                        raise HTTPException(403, 'Only Sonnet and Haiku models are available on this account')
                     model = await asyncio.to_thread(models.validate, body.model)
                 previous = await asyncio.to_thread(chat_models.snapshot, sid, records)
                 # Effort belongs to the chat, not to a model family: it stays when the model changes, and Auto chooses its own.
@@ -473,8 +475,10 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 else:
                     if body.effort is not None and body.effort not in chat_models.EFFORTS:
                         raise HTTPException(400, 'bad effort')
+                    if body.effort is not None and body.effort not in models.efforts_for_user(model):
+                        raise HTTPException(403, 'Effort levels above high are only available to the portal owner')
                     asked = body.effort or previous.get('effort') or models.DEFAULT_EFFORT
-                    effort = models.fit_effort(model, asked)
+                    effort = models.fit_effort_for_user(model, asked)
                 await asyncio.to_thread(chat_lifecycle.save, sid, False, item['cwd'], item['modified'],
                                         model=model, model_source='selected', model_saved_at=time.time(),
                                         effort=effort, effort_model=model, effort_source='selected')
@@ -690,6 +694,10 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     picked = early or await asyncio.to_thread(decision.pick, body.text or '', decision.available())
                     model = picked['model']
                 else:
+                    if models.is_guest() and not models.allowed_for_user(choice):
+                        if body.model not in (None, 'default'):
+                            raise HTTPException(403, 'Only Sonnet and Haiku models are available on this account')
+                        choice = models.clamp_model_for_user(choice)
                     model = await asyncio.to_thread(models.validate, choice)
                 if sid in live:
                     await tmuxctl.kill(live[sid]["name"])
@@ -700,7 +708,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                         raise HTTPException(503, "Could not clear the previous message; try again")
                 name = session_name(sid)
                 path = await asyncio.to_thread(transcript.locate, config.HISTORY_DIR, sid)
-                effort = models.fit_effort(model, picked['effort'] if picked else remembered.get('effort') or models.DEFAULT_EFFORT)
+                effort = models.fit_effort_for_user(model, picked['effort'] if picked else remembered.get('effort') or models.DEFAULT_EFFORT)
                 strategy = picked.get('strategy') if picked else remembered.get('strategy')
                 command = build_command(sid, model, effort, path)
                 await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort,
@@ -799,8 +807,10 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 if choice in (None, "default", decision.AUTO):
                     model = await asyncio.to_thread(models.validate, models.LATEST["sonnet"])
                 else:
-                    model = await asyncio.to_thread(models.validate, choice)
-                effort = remembered.get("effort") if remembered.get("model") == model and remembered.get("effort") in chat_models.EFFORTS else None
+                    safe_choice = models.clamp_model_for_user(choice) if models.is_guest() else choice
+                    model = await asyncio.to_thread(models.validate, safe_choice)
+                saved_effort = remembered.get("effort") if remembered.get("model") == model and remembered.get("effort") in chat_models.EFFORTS else None
+                effort = models.fit_effort_for_user(model, saved_effort) if (saved_effort and models.is_guest()) else saved_effort
                 name = session_name(sid)
                 command = build_command(sid, model, effort, None)
                 await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort)

@@ -180,7 +180,7 @@ async def operate(name, model=None, effort=None):
             data = await menu(name)
             opened = True
             if model is None:
-                return await remember(name, await complete_menu(name, data))
+                return models.filter_menu_for_user(await remember(name, await complete_menu(name, data)))
             if model == models.OPUSPLAN and data['checked'] != model:
                 switch_started = True
                 data = await type_model(name, model)
@@ -234,7 +234,7 @@ async def operate(name, model=None, effort=None):
             opened = True
             if verified['checked'] != model or verified['effort'] != effort:
                 raise TmuxError(409, 'Claude did not confirm; check the console')
-            return await remember(name, await complete_menu(name, verified))
+            return models.filter_menu_for_user(await remember(name, await complete_menu(name, verified)))
         except TmuxError as e:
             setattr(e, 'model_unchanged', not switch_started)
             raise

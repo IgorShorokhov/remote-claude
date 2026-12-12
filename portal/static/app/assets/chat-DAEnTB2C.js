@@ -1,1 +1,0 @@
-import{t as e}from"./DesktopScreen-mUk-73i1.js";import{h as t}from"./index-CQXArvi8.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`chat`,tab:t,active:r})}export{r as default};

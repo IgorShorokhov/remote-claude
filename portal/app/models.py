@@ -4,7 +4,7 @@ import re
 import stat
 from pathlib import Path
 
-from . import config
+from . import config, users
 
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,190}(?:\[1m\])?")
 LATEST = {'opus': 'claude-opus-5-5', 'sonnet': 'claude-sonnet-5-5', 'haiku': 'claude-haiku-5-5', 'fable': 'claude-fable-5-2'}
@@ -144,6 +144,77 @@ def fit_effort(model, effort) -> str:
         return effort
     asked = ALL_EFFORTS.index(effort) if effort in ALL_EFFORTS else ALL_EFFORTS.index(DEFAULT_EFFORT)
     return min(levels, key=lambda level: (abs(ALL_EFFORTS.index(level) - asked), -ALL_EFFORTS.index(level)))
+
+
+GUEST_EFFORTS = ('low', 'medium', 'high')
+GUEST_FAMILIES = ('sonnet', 'haiku')
+
+
+def is_guest() -> bool:
+    return not users.is_primary()
+
+
+def allowed_for_user(value: str | None) -> bool:
+    """Guests use only Sonnet and Haiku (plus default/auto placeholders); Opus and Fable stay owner-only."""
+    if not is_guest() or value in (None, 'default', 'auto'):
+        return True
+    canon = canonical(value)
+    if not isinstance(canon, str):
+        return False
+    if canon == OPUSPLAN:
+        return False
+    match = FULL_RE.fullmatch(canon)
+    if match:
+        return match.group(1) in GUEST_FAMILIES
+    low = canon.lower()
+    return any(f in low for f in GUEST_FAMILIES) and not any(f in low for f in ('opus', 'fable'))
+
+
+def clamp_model_for_user(value: str | None) -> str:
+    if value in (None, 'default'):
+        return DEFAULT
+    if allowed_for_user(value):
+        return canonical(value)
+    return DEFAULT
+
+
+def efforts_for_user(model) -> tuple:
+    levels = efforts_for(model)
+    if not is_guest():
+        return levels
+    filtered = tuple(level for level in levels if level in GUEST_EFFORTS)
+    return filtered or GUEST_EFFORTS
+
+
+def fit_effort_for_user(model, effort) -> str:
+    levels = efforts_for_user(model)
+    if effort in levels:
+        return effort
+    asked = ALL_EFFORTS.index(effort) if effort in ALL_EFFORTS else ALL_EFFORTS.index(DEFAULT_EFFORT)
+    return min(levels, key=lambda level: (abs(ALL_EFFORTS.index(level) - asked), -ALL_EFFORTS.index(level)))
+
+
+def filter_menu_for_user(data: dict) -> dict:
+    if not is_guest() or not isinstance(data, dict):
+        return data
+    rows = data.get('models')
+    if not isinstance(rows, list):
+        return data
+    filtered = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rid = row.get('id')
+        if not allowed_for_user(rid):
+            continue
+        item = dict(row)
+        if rid not in (None, 'default', 'auto'):
+            item['efforts'] = list(efforts_for_user(rid))
+        filtered.append(item)
+    out = {**data, 'models': filtered}
+    if 'total' in out:
+        out['total'] = len(filtered)
+    return out
 
 
 def merge_rows(cli_rows: list[dict]) -> list[dict]:

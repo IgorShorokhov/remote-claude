@@ -404,7 +404,7 @@ class Chat:
         rows = models.merge_rows(self.models)
         chosen = self.meta.get("model") or self.current_model or "default"
         effort = self.meta.get("effort") or None
-        return {"models": rows, "selected": chosen, "checked": chosen, "effort": effort, "total": len(rows), "source": "claude_agent"}
+        return models.filter_menu_for_user({"models": rows, "selected": chosen, "checked": chosen, "effort": effort, "total": len(rows), "source": "claude_agent"})
 
     async def operate(self, model=None, effort=None):
         if self.working:
@@ -413,7 +413,8 @@ class Chat:
             raise busy
         # A level the model does not take is refused here, before the CLI is asked: the CLI would answer with its own error.
         target = model or self.meta.get("model") or self.current_model
-        if effort is not None and models.efforts_for(target) and effort not in models.efforts_for(target):
+        allowed_efforts = models.efforts_for_user(target)
+        if effort is not None and allowed_efforts and effort not in allowed_efforts:
             raise TmuxError(400, f"{models.label(target)} does not take the {effort} effort level")
         if model is not None:
             await self.request("set_model", model=model)

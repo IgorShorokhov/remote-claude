@@ -35,7 +35,12 @@ def ensure(root: Path) -> dict:
     value = sid()
     records = chat_lifecycle.load()
     if value in records:
-        return records[value]
+        existing = records[value]
+        if not existing.get("awake") and existing.get("model") is None and existing.get("cwd") and decision.available():
+            chat_lifecycle.save(value, False, existing["cwd"], existing.get("modified", time.time()),
+                                model=decision.AUTO, model_source="auto", model_saved_at=time.time())
+            return chat_lifecycle.load()[value]
+        return existing
     folder = root / FOLDER
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)

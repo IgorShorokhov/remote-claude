@@ -143,6 +143,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
     @r.get("/api/models")
     async def model_list():
         data = await asyncio.to_thread(models.catalog)
+        data = models.filter_menu_for_user(data)
         if decision.available():
             auto = {'id': decision.AUTO, 'label': 'Auto', 'source': 'auto', 'note': 'Automatic: model and effort are chosen for you'}
             data = {**data, 'models': [auto, *data['models']]}
@@ -200,6 +201,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise HTTPException(400, "Name: a-z, 0-9, - or _, up to 24 chars.")
         try:
             choice = (body.model if body.model not in (None, 'default') else models.DEFAULT) if body.start_claude else body.model
+            if not models.allowed_for_user(choice):
+                raise HTTPException(403, "Only Sonnet and Haiku models are available on this account")
             model = await asyncio.to_thread(models.validate, choice)
             info = await fsroots.ahome_path(body.path)
             if not info["exists"]:
@@ -210,7 +213,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 raise HTTPException(400, "Model and continue need Claude Code")
             command = [config.CLAUDE_BIN]
             sid = None
-            effort = models.fit_effort(model, models.DEFAULT_EFFORT) if model is not None else None
+            effort = models.fit_effort_for_user(model, models.DEFAULT_EFFORT) if model is not None else None
             if body.continue_chat:
                 own = [i for i in await asyncio.to_thread(history.items) if i['cwd'] and Path(i['cwd']).resolve() == cwd]
                 if not own:
@@ -218,7 +221,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 sid = own[0]['id']
                 remembered = await asyncio.to_thread(chat_models.snapshot, sid, await asyncio.to_thread(chat_lifecycle.load))
                 if remembered.get('effort'):
-                    effort = models.fit_effort(model, remembered['effort'])
+                    effort = models.fit_effort_for_user(model, remembered['effort'])
             if model is not None:
                 command.extend(["--model", model])
             if effort is not None:
@@ -310,6 +313,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
     async def switch_model(name: str, body: ModelIn):
         if body.confirm != name or not body.confirm_idle:
             raise HTTPException(400, "Confirm Claude is idle with an empty prompt")
+        if not models.allowed_for_user(body.model):
+            raise HTTPException(403, "Only Sonnet and Haiku models are available on this account")
         try:
             model = await asyncio.to_thread(models.validate, body.model)
             await tmuxctl.request_model(name, model)
@@ -355,6 +360,11 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise HTTPException(400, "Pick a CLI model and effort low/medium/high/xhigh/max")
         if body.model is None and body.effort is not None:
             raise HTTPException(400, "Model required")
+        if models.is_guest():
+            if body.model is not None and not models.allowed_for_user(body.model):
+                raise HTTPException(403, "Only Sonnet and Haiku models are available on this account")
+            if body.effort is not None and body.effort not in models.GUEST_EFFORTS:
+                raise HTTPException(403, "Effort levels above high are only available to the portal owner")
         try:
             if agentctl.has(name):
                 return await agentctl.chat_for(name).operate(body.model, body.effort)

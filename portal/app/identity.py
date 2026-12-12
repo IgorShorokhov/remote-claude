@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-from . import config, connectors, ext, personal, statusline, users
+from . import config, connectors, ext, models, personal, statusline, users
 
 OWNER = "owner"
 GUEST = "guest"
@@ -87,6 +87,7 @@ OWNER_PERMISSIONS = {"allow": ["Bash", "Read", "Edit", "Write", "NotebookEdit", 
 
 # claude.ai connectors are disabled here (decision 279); Haiku is allowed strictly for simple read-only lookups without skills (decision 294).
 MODEL_FLOOR = {"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+GUEST_MODEL_FLOOR = {**MODEL_FLOOR, "ANTHROPIC_DEFAULT_OPUS_MODEL": models.LATEST["sonnet"]}
 VALID_SCALES = ("direct", "subagents", "workflow")
 
 ORCHESTRATION = (
@@ -101,6 +102,11 @@ ORCHESTRATION = (
     "sentence what it will run and its approximate scope.\n"
     "If the session includes a [task-scale: direct|subagents|workflow] hint, follow that tier unless actual scope clearly requires otherwise. "
     "Report in plain words what each helper did; when the person corrects or stops a helper, forward with SendMessage, stop with TaskStop, or redo."
+)
+GUEST_ORCHESTRATION = (
+    "Helpers and token economy: work directly in the main chat by default and keep answers concise without redundant file reads. "
+    "Never use run_workflow or multi-agent fan-outs. "
+    "Spawn at most one Haiku subagent (model=\"haiku\") only when searching across many files; never spawn Sonnet or Opus subagents."
 )
 
 
@@ -123,7 +129,7 @@ def settings(who: str, agent: bool = False) -> str:
     # The global CLAUDE.md is the owner's: its server and laptop notes stay out of other accounts' chats.
     own = str(config.HOME / ".claude/CLAUDE.md")
     # Guest chats run as the same Linux user, which has passwordless sudo: a guest's sudo would be root, so it is denied here.
-    return json.dumps({"autoMemoryEnabled": False, "env": MODEL_FLOOR, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
+    return json.dumps({"autoMemoryEnabled": False, "env": GUEST_MODEL_FLOOR, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
                        "hooks": PROMPT_HOOK, "permissions": {**BROWSER_PERMISSIONS, "deny": [*OWNER_CONNECTORS, OWNER_BROWSER, "Bash(sudo:*)", f"Read(/{config.HOME}/.local/state/agent-portal/**)"]}})
 
 PROMPTS = {
@@ -156,8 +162,8 @@ def common(who: str | None = None, outbox: bool = True, skills: bool = True, wid
 
 
 def claude_args(who: str, agent: bool = False, task_scale: str | None = None) -> list[str]:
-    sections = [common(who), ORCHESTRATION]
-    if task_scale in VALID_SCALES:
+    sections = [common(who), ORCHESTRATION if who == OWNER else GUEST_ORCHESTRATION]
+    if who == OWNER and task_scale in VALID_SCALES:
         sections.append(f"Task scale hint for this session: [task-scale: {task_scale}]. Follow this tier unless actual task complexity clearly requires otherwise.")
     sections += [title + "\n\n" + neutralize(body) for title, body in personal.parts()]
     path = personal.write_context("\n\n".join(sections) + "\n")
