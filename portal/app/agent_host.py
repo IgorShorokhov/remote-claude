@@ -28,6 +28,12 @@ QUEUE = 65536
 ENV_KEYS = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 
 
+def allowed_command(argv):
+    """`claude` with any arguments, or the agy CLI asked only for its ACP server or its quota listing."""
+    program = os.path.basename(argv[0])
+    return program == "claude" or (program == "agy" and len(argv) == 2 and argv[1] in ("acp", "usage"))
+
+
 _alive = set()  # the event loop keeps only a weak reference to a task: hold each one until it ends
 
 
@@ -238,8 +244,8 @@ class Host:
         if old and old.code is None:
             return {"ok": False, "error": "already running"}
         argv, cwd, meta = request.get("argv"), request.get("cwd"), request.get("meta") or {}
-        if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv) and os.path.basename(argv[0]) == "claude"):
-            return {"ok": False, "error": "only claude can be started"}
+        if not (isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv) and allowed_command(argv)):
+            return {"ok": False, "error": "only claude or agy acp/usage can be started"}
         if not isinstance(cwd, str) or not os.path.isdir(cwd) or not isinstance(meta, dict):
             return {"ok": False, "error": "bad cwd or meta"}
         env = dict(os.environ)

@@ -96,11 +96,8 @@ async def refresh(store):
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    from . import chat_runtime, memory_job
-    from . import features
+    from . import chat_runtime
     tasks = [asyncio.create_task(refresh(app.state.presence)), asyncio.create_task(chat_runtime.refresh())]
-    if features.on("memory"):
-        tasks.append(asyncio.create_task(memory_job.loop()))
     try:
         yield
     finally:

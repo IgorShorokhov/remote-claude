@@ -96,7 +96,7 @@ EOTS
   fi
 
   out=$(cat <<'EOT' | sed -e "s|@LISTEN@|$LISTEN|g" -e "s|@AUTH@|$AUTH|g" -e "s|@ROLES@|$ROLES|g" \
-      -e "s|@PORTAL@|$PORTAL|g" -e "s|@KASM_ADMIN@|$KASM_ADMIN|g" -e "s|@KASM_CHAT@|$KASM_CHAT|g" -e "s|@KASM_ANTIGRAVITY@|${KASM_ANTIGRAVITY:-127.0.0.1:8446}|g" \
+      -e "s|@PORTAL@|$PORTAL|g" -e "s|@KASM_ADMIN@|$KASM_ADMIN|g" -e "s|@KASM_CHAT@|$KASM_CHAT|g" \
       -e "s|@ADMIN@|$ADMIN|g" -e "s|@EDUCATION@|${EDUCATION:-127.0.0.1:8091}|g"
 {
 	auto_https off
@@ -321,34 +321,6 @@ EOTS
 					respond "forbidden" 403
 				}
 
-				handle_path /desktop/antigravity/* {
-					handle @role_any {
-						forward_auth @PORTAL@ {
-							uri /api/access/gate/antigravity
-							header_up -Upgrade
-							header_up -Connection
-							header_up -Cookie
-							header_up -Authorization
-						}
-						request_header Authorization {env.KASM_ANTIGRAVITY_BASIC}
-						request_header -Cookie
-						header {
-							defer
-							Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' data: blob: wss://{args[0]}; frame-ancestors 'self' https://{args[0]}; object-src 'none'; base-uri 'none'"
-						}
-						reverse_proxy @KASM_ANTIGRAVITY@ {
-							header_down -WWW-Authenticate
-							header_down -X-Frame-Options
-							header_down -Frame-Options
-							header_down -Content-Security-Policy
-							header_down -Cross-Origin-Embedder-Policy
-							header_down -Cross-Origin-Opener-Policy
-							header_down -Cross-Origin-Resource-Policy
-						}
-					}
-					respond "forbidden" 403
-				}
-
 				handle_path /desktop/admin/* {
 					handle @role_any {
 						forward_auth @PORTAL@ {
@@ -558,7 +530,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if name == "portal" and self.path.split("?")[0] in ("/api/access/gate/chat", "/api/access/gate/browser", "/api/access/gate/antigravity"):
+        if name == "portal" and self.path.split("?")[0] in ("/api/access/gate/chat", "/api/access/gate/browser"):
             leaked = any(self.headers.get(k) for k in ("Upgrade", "Authorization", "Cookie"))
             who = self.headers.get("X-Forwarded-Email") or ""
             role = self.headers.get("X-Portal-Role") or ""
@@ -589,7 +561,7 @@ class H(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do_PATCH = handle_any
 ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 EOT
-  for spec in portal:18081 kasm-admin:18444 kasm-chat:18445 kasm-antigravity:18446; do
+  for spec in portal:18081 kasm-admin:18444 kasm-chat:18445; do
     python3 -I "$T/stub.py" "${spec%%:*}" "${spec##*:}" &
     pids="$pids $!"
   done
@@ -603,9 +575,9 @@ map {http.request.header.X-Forwarded-Email} {portal_role} {
 }
 EOT
   LOGBLOCK=$(logblock "$T/access.log") LISTEN=18080 AUTH=127.0.0.1:18081 ROLES=$T/roles.caddy PORTAL=127.0.0.1:18081 \
-    KASM_ADMIN=127.0.0.1:18444 KASM_CHAT=127.0.0.1:18445 KASM_ANTIGRAVITY=127.0.0.1:18446 ADMIN=off caddyfile > "$T/Caddyfile"
+    KASM_ADMIN=127.0.0.1:18444 KASM_CHAT=127.0.0.1:18445 ADMIN=off caddyfile > "$T/Caddyfile"
   XDG_CONFIG_HOME=$T/cfg XDG_DATA_HOME=$T/data HOME=$T \
-    PORTAL_HOST=portal.test.invalid KASM_ADMIN_BASIC="Basic test-admin" KASM_CHAT_BASIC="Basic test-chat" KASM_ANTIGRAVITY_BASIC="Basic test-agy" \
+    PORTAL_HOST=portal.test.invalid KASM_ADMIN_BASIC="Basic test-admin" KASM_CHAT_BASIC="Basic test-chat" \
     "$CADDY_BIN" run --config "$T/Caddyfile" --adapter caddyfile >"$T/caddy.log" 2>&1 &
   pids="$pids $!"
 
@@ -714,7 +686,6 @@ EOT
   check 403 "user экран Ubuntu" user GET /desktop/ubuntu/
   check 403 "закрытый раздел Chat: экран чата" closed GET /desktop/chat/
   check 403 "закрытый раздел Browser: экран браузера" closed GET /desktop/admin/
-  check 403 "закрытый раздел Antigravity: экран Antigravity" closed GET /desktop/antigravity/
   check 403 "закрытый раздел Chat: глубокий путь" closed GET /desktop/chat/vnc.html
   check 403 "закрытый раздел Chat: WebSocket со своим Origin" closed GET /desktop/chat/websockify -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: $OK"
   deny_body "закрытый раздел Chat получил экран" 'kasm-chat'
@@ -733,7 +704,6 @@ EOT
   check 200 "admin /api/term" admin GET /api/term
   check 200 "admin экран чата" admin GET /desktop/chat/
   check 200 "admin экран админа" admin GET /desktop/admin/
-  check 200 "admin экран Antigravity" admin GET /desktop/antigravity/
   check 200 "admin экран Ubuntu" admin GET /desktop/ubuntu/
   check 403 "admin прочее" admin GET /evil
   check 403 "admin корень /desktop/" admin GET /desktop/
@@ -999,7 +969,7 @@ if [ ! -e "$ACCESSOFF" ]; then
 fi
 LISTEN=8080 AUTH=127.0.0.1:4180 TS_LISTEN=${TS_HOST:+8082} TS_AUTH=${TS_HOST:+127.0.0.1:4181} \
   ROLES=/etc/caddy/roles.caddy PORTAL=unix//run/agent-portal/portal.sock \
-  KASM_ADMIN=127.0.0.1:8444 KASM_CHAT=127.0.0.1:8445 KASM_ANTIGRAVITY=127.0.0.1:8446 ADMIN=unix//run/caddy/admin.sock caddyfile > "$CF"
+  KASM_ADMIN=127.0.0.1:8444 KASM_CHAT=127.0.0.1:8445 ADMIN=unix//run/caddy/admin.sock caddyfile > "$CF"
 # Keep the working file: if the new one fails validation below, it is put back, so a later restart of Caddy still starts.
 [ -f /etc/caddy/Caddyfile ] && cp -p /etc/caddy/Caddyfile "$CD/Caddyfile.prev"
 put /etc/caddy/Caddyfile 644 root:root < "$CF"
@@ -1049,7 +1019,6 @@ ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
 EnvironmentFile=/etc/agent-system/portal.env
 EnvironmentFile=-/etc/agent-system/secrets/kasmvnc-admin.env
 EnvironmentFile=-/etc/agent-system/secrets/kasmvnc-chat.env
-EnvironmentFile=-/etc/agent-system/secrets/kasmvnc-antigravity.env
 SupplementaryGroups=agent-portal
 RuntimeDirectory=caddy
 RuntimeDirectoryMode=0755

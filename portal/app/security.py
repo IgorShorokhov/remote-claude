@@ -13,7 +13,6 @@ READ = frozenset({"GET", "HEAD"})
 BACKUP_OWNER = config.OWNER_EMAIL
 
 TABS = (
-    ("antigravity", "Antigravity"),
     ("chat", "Chat"),
     ("browser", "Browser"),
     ("code", "Code"),
@@ -51,7 +50,7 @@ PUBLIC_EXT = frozenset({("POST", "/ext/device"), ("POST", "/ext/poll"), ("POST",
                         ("GET", "/ext/enter"), ("GET", "/ext/verify")})
 # The browser extension's socket proves itself with a browser-kind token in its first message (browser_bridge.py).
 PUBLIC_WS = frozenset({"/ext/bridge"})
-PUBLIC_GATES = frozenset({accounts.GATE, accounts.EDUCATION_GATE, accounts.ANTIGRAVITY_GATE, accounts.BROWSER_GATE})
+PUBLIC_GATES = frozenset({accounts.GATE, accounts.EDUCATION_GATE, accounts.BROWSER_GATE})
 EDUCATION_AI_PREFIX = "/api/education/ai/"
 RAW_UPLOAD = "/api/uploads/raw"
 RAW_UPLOAD_BACKUP = re.compile(r"/api/(?:backup|backup-opencode)/chats/[0-9a-f]{32}/uploads/raw")

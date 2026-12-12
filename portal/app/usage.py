@@ -14,8 +14,8 @@ from .usage_periods import WINDOWS, with_resets
 
 SESSION = 'portal@usage'
 TTL = 60.0
-KEEP_DELAY = 10.0
-KEEP_EVERY = 120.0
+KEEP_DELAY = 5.0
+KEEP_EVERY = 60.0
 KEEP_RECYCLE = 6 * 3600.0
 _kept: dict = {'born': 0.0}
 
@@ -142,7 +142,7 @@ def keeper_enabled():
     chosen = os.environ.get('PORTAL_USAGE_KEEPER')
     if chosen is not None:
         return chosen == '1'
-    return config.CHAT_MODE == 'agent' and __file__.startswith('/opt/agent-portal/')
+    return config.CHAT_MODE == 'agent' and __file__.startswith(('/opt/agent-portal/', '/app/app/'))
 
 
 def remember_kept(rows):
@@ -289,7 +289,7 @@ async def _ask_chat(chat):
 
 
 async def _refresh():
-    live = [c for c in agentctl.hub.chats.values() if c.alive and c.ready]
+    live = [c for c in agentctl.hub.chats.values() if c.alive and c.ready and getattr(c, 'engine', 'claude') != 'agy']
     pending = {asyncio.ensure_future(_ask_chat(c)) for c in live}
     try:
         while pending:
@@ -339,7 +339,7 @@ async def agent_get(refresh=False):
         best = freshest()
     running = any(t is not None and not t.done() for t in (_flight['task'], _flight.get('cli')))
     if best is None:
-        live = any(c.alive and c.ready for c in agentctl.hub.chats.values())
+        live = any(c.alive and c.ready and getattr(c, 'engine', 'claude') != 'agy' for c in agentctl.hub.chats.values())
         return {'ok': False, 'rows': [], 'checked_at': now, 'last_ok_at': None, 'source': 'claude_agent', 'refreshing': running,
                 'error': 'Reading the limits…' if running else 'Open a chat to see the limits' if not live else 'No reading yet'}
     rows, at, source = best

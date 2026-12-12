@@ -4,9 +4,8 @@ A section that is off disappears from every account's menu and its API answers 4
 """
 from . import config
 
-ALL = ("antigravity", "chat", "browser", "console", "backup", "prompts", "skills", "instructions", "memory", "devices", "pc", "sync", "vpn", "ubuntu", "access", "voice", "rustvy", "education")
+ALL = ("chat", "browser", "console", "backup", "prompts", "skills", "instructions", "memory", "devices", "pc", "sync", "vpn", "ubuntu", "access", "voice", "rustvy", "education")
 PREFIXES = {
-    "antigravity": ("/api/access/gate/antigravity",),
     "browser": ("/api/access/gate/browser",),
     "console": ("/api/consoles",),
     "backup": ("/api/backup", "/api/backup-opencode"),

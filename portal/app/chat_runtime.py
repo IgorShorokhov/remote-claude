@@ -166,7 +166,7 @@ async def expire_temporary(item, sid):
         tmuxctl._recent_claude.pop(name, None)
         await asyncio.to_thread(temporary.purge_safely, config.HISTORY_DIR, sid)
         await asyncio.to_thread(chat_lifecycle.save, sid, False, item['path'], now, temporary=True,
-                                model=decision.AUTO, model_source='auto', model_saved_at=now, effort=None, auto=None)
+                                model=decision.AUTO, model_source='auto', model_saved_at=now, effort=None, auto=None, acp=None, engine=None)
         log.info('Temporary chat cleared after idle timeout and reset to Auto')
         return
     if choice in (None, 'default', decision.AUTO):
@@ -174,12 +174,15 @@ async def expire_temporary(item, sid):
     else:
         model = await asyncio.to_thread(models.validate, models.clamp_model_for_user(choice) if models.is_guest() else choice)
     saved_effort = remembered.get('effort') if remembered.get('model') == model and remembered.get('effort') in chat_models.EFFORTS else None
-    effort = models.fit_effort_for_user(model, saved_effort) if (saved_effort and models.is_guest()) else saved_effort
+    effort = (models.fit_effort_for_user(model, saved_effort) or None) if saved_effort else None
+    if not models.efforts_for_user(model):
+        effort = None
     login_tag = await tmuxctl.option(name, '@portal_login')
     mail = users.email_for(users.uid())
     await tmuxctl.kill(name)
     tmuxctl._recent_claude.pop(name, None)
     await asyncio.to_thread(temporary.purge_safely, config.HISTORY_DIR, sid)
+    await asyncio.to_thread(chat_lifecycle.save, sid, False, item['path'], now, temporary=True, acp=None, engine=models.engine_of(model))
     command = [config.CLAUDE_BIN] + (['--model', model] if model else []) + ['--session-id', sid]
     if effort:
         command += ['--effort', effort]
@@ -189,7 +192,8 @@ async def expire_temporary(item, sid):
         await tmuxctl._create_unlocked(name, item['path'], True, command, tag=sid, model=model, effort=effort)
     except (OSError, HTTPException, tmuxctl.TmuxError):
         await asyncio.to_thread(chat_lifecycle.save, sid, False, item['path'], now, temporary=True,
-                                model=model, model_source='launch_requested', model_saved_at=now, effort=effort, effort_model=model)
+                                model=model, model_source='launch_requested', model_saved_at=now, effort=effort, effort_model=model,
+                                engine=models.engine_of(model))
         raise
     finally:
         if login_tok is not None:
@@ -197,7 +201,8 @@ async def expire_temporary(item, sid):
         if email_tok is not None:
             users.email.reset(email_tok)
     await asyncio.to_thread(chat_lifecycle.save, sid, True, item['path'], now, temporary=True,
-                            model=model, model_source='launch_requested', model_saved_at=now, effort=effort, effort_model=model)
+                            model=model, model_source='launch_requested', model_saved_at=now, effort=effort, effort_model=model,
+                            engine=models.engine_of(model))
     log.info('Temporary chat cleared after idle timeout and restarted fresh')
 
 

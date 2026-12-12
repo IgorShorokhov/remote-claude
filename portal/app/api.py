@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard, is_admin
-from . import agentctl, agents_view, backupinfo, chat_lifecycle, chat_models, cli_controls, cli_prompt, config, decision, dictation, fileview, fsroots, limits, models, ownership, pcguard, syncinfo, temporary, term, tmuxctl, transcript, uploads, usage, usage_stats
+from . import users, agentctl, agents_view, backupinfo, chat_lifecycle, chat_models, cli_controls, cli_prompt, config, decision, dictation, fileview, fsroots, limits, models, ownership, pcguard, syncinfo, temporary, term, tmuxctl, transcript, uploads, usage, usage_stats
 from .history import UUID_RE, HistoryIndex
 from .model_observation import ModelObserver
 
@@ -328,7 +328,39 @@ def build_router(history: HistoryIndex) -> APIRouter:
 
     @r.get("/api/usage")
     async def usage_limits(refresh: bool = False):
-        return await usage.get(refresh)
+        data = await usage.get(refresh)
+        if isinstance(data, dict) and isinstance(data.get("rows"), list):
+            base = [{**row, "group": row.get("group") or "claude"} for row in data["rows"]]
+            from . import agy_chat
+            extra = await agy_chat.usage_rows(agentctl.hub, refresh=refresh)
+            agy_busy = agy_chat.usage_refreshing()
+            if extra:
+                if base:
+                    data = {
+                        **data,
+                        "rows": [*base, *extra],
+                        "ok": True,
+                        "refreshing": bool(data.get("refreshing")) or (refresh and agy_busy),
+                    }
+                else:
+                    checked = agy_chat.usage_checked_at() or time.time()
+                    data = {
+                        **data,
+                        "rows": extra,
+                        "ok": True,
+                        "checked_at": checked,
+                        "age": max(0, int(time.time() - checked)),
+                        "refreshing": bool(data.get("refreshing")) or (refresh and agy_busy),
+                    }
+            elif base:
+                data = {
+                    **data,
+                    "rows": base,
+                    "refreshing": bool(data.get("refreshing")) or agy_busy,
+                }
+            elif agy_busy:
+                data = {**data, "refreshing": True}
+        return data
 
     @r.get("/api/usage/stats")
     async def usage_statistics():
@@ -360,7 +392,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise HTTPException(400, "Confirm Claude is idle with an empty prompt")
         if body.model is not None:
             body.model = models.canonical(body.model)
-        if body.model is not None and ((body.model not in ('default', models.OPUSPLAN) and not models.FULL_RE.fullmatch(body.model)) or body.effort not in (None, 'low', 'medium', 'high', 'xhigh', 'max')):
+        if body.model is not None and ((body.model not in ('default', models.OPUSPLAN) and not models.FULL_RE.fullmatch(body.model) and body.model not in models.GOOGLE_IDS) or body.effort not in (None, 'low', 'medium', 'high', 'xhigh', 'max')):
             raise HTTPException(400, "Pick a CLI model and effort low/medium/high/xhigh/max")
         if body.model is None and body.effort is not None:
             raise HTTPException(400, "Model required")
@@ -371,7 +403,54 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 raise HTTPException(403, "Effort levels above high are only available to the portal owner")
         try:
             if agentctl.has(name):
-                return await agentctl.chat_for(name).operate(body.model, body.effort)
+                chat = agentctl.chat_for(name)
+                if body.model is not None and models.engine_of(body.model) != getattr(chat, "engine", "claude"):
+                    if chat.working:
+                        return await chat.operate(body.model, body.effort)
+                    sid = getattr(chat, "session_id", None) or chat.meta.get("sid")
+                    if sid and not await asyncio.to_thread(agentctl.chat_has_history, sid):
+                        from . import chats, identity
+                        target = await asyncio.to_thread(models.validate, body.model)
+                        allowed_efforts = models.efforts_for_user(target)
+                        if body.effort is not None and allowed_efforts and body.effort not in allowed_efforts:
+                            raise HTTPException(400, f"{models.label(target)} does not take the {body.effort} effort level")
+                        effort = models.fit_effort_for_user(target, body.effort or chat.meta.get("effort") or models.DEFAULT_EFFORT) or None
+                        cwd = chat.cwd
+                        title = chat.meta.get("title")
+                        task_scale = chat.meta.get("task_scale")
+                        is_temp = temporary.is_temporary(sid)
+                        records = await asyncio.to_thread(chat_lifecycle.load)
+                        prev_rec = records.get(sid, {})
+                        modified = prev_rec.get("modified") or float(chat.meta.get("started") or time.time())
+                        await tmuxctl.kill(name)
+                        tmuxctl._recent_claude.pop(name, None)
+                        await asyncio.to_thread(
+                            chat_lifecycle.save, sid, True, cwd, modified,
+                            acp=None, engine=models.engine_of(target),
+                            **({"temporary": True} if is_temp else {}),
+                        )
+                        command = chats.build_command(sid, target, effort, None)
+                        await tmuxctl.create(
+                            name, cwd, True, command, tag=sid, model=target, effort=effort,
+                            **({"task_scale": task_scale} if task_scale in identity.VALID_SCALES else {}),
+                        )
+                        if title:
+                            await tmuxctl.set_title(name, title)
+                        new_chat = agentctl.chat_for(name)
+                        confirmed_effort = (new_chat.meta.get("effort") or None) if getattr(new_chat, "engine", "claude") == "agy" else effort
+                        new_chat.meta["model_state"] = "cli_confirmed"
+                        await agentctl.hub.call({"op": "meta", "name": name, "meta": {"model_state": "cli_confirmed"}})
+                        await asyncio.to_thread(
+                            chat_lifecycle.save, sid, True, cwd, modified,
+                            model=target, model_source="cli_confirmed", model_saved_at=time.time(),
+                            effort=confirmed_effort, effort_model=target, effort_source="cli_confirmed", effort_saved_at=time.time(),
+                            engine=models.engine_of(target),
+                            **({"temporary": True} if is_temp else {}),
+                        )
+                        data = new_chat.menu()
+                        label = next((row["label"] for row in data["models"] if row["id"] == data["selected"]), data["selected"])
+                        return {**data, "model": target, "model_state": "cli_confirmed", "cli_model": label, "compacted": False}
+                return await chat.operate(body.model, body.effort)
             return await cli_controls.operate(name, body.model, body.effort)
         except tmuxctl.TmuxError as e:
             if getattr(e, 'model_unchanged', False):

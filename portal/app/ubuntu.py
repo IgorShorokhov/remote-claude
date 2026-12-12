@@ -23,8 +23,6 @@ WHITELIST_UNITS = (
     "kasmvnc",
     "kasmvnc-chat",
     "chat-desktop",
-    "kasmvnc-antigravity",
-    "antigravity-desktop",
     "oauth2-proxy",
     "syncthing@claude",
 )

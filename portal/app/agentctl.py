@@ -32,6 +32,20 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 COMPACT_SWITCH_TOKENS = 20_000
 COMPACT_SWITCH_TIMEOUT = 90.0
 CACHE_HOT_WINDOW = 58 * 60
+# Processes of other services (the Education assistant) live in the same host but are not Code Web chats.
+SERVICES = ("education", "agyusage", "discipline")
+
+
+def chat_has_history(sid: str | None) -> bool:
+    if not sid:
+        return False
+    path = transcript.locate(config.HISTORY_DIR, sid)
+    if path is None:
+        return False
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def _model_rank(model_id: str | None) -> int:
@@ -432,6 +446,25 @@ class Chat:
     # --- model, effort, compact -----------------------------------------------------------------------------------------------
     def menu(self):
         rows = models.merge_rows(self.models)
+        if not any(r.get("id") == models.OPUSPLAN for r in rows):
+            try:
+                cat_ids = {m["id"] for m in models.catalog()["models"]}
+            except Exception:
+                cat_ids = set()
+            if models.OPUSPLAN in cat_ids:
+                opus_row = {"id": models.OPUSPLAN, "label": models.label(models.OPUSPLAN), "position": len(rows) + 1,
+                            "enabled": True, "efforts": list(models.efforts_for(models.OPUSPLAN)),
+                            "engine": "claude", "group": "Anthropic"}
+                if models.OPUSPLAN in models.NOTES:
+                    opus_row["note"] = models.NOTES[models.OPUSPLAN]
+                at = next((i for i, r in enumerate(rows) if r.get("engine") == "agy"), len(rows))
+                rows.insert(at, opus_row)
+                for idx, row in enumerate(rows, 1):
+                    row["position"] = idx
+        if chat_has_history(getattr(self, "session_id", None) or self.meta.get("sid")):
+            for row in rows:
+                if row.get("engine") == "agy":
+                    row["enabled"] = False
         chosen = self.meta.get("model") or self.current_model or "default"
         effort = self.meta.get("effort") or None
         return models.filter_menu_for_user({"models": rows, "selected": chosen, "checked": chosen, "effort": effort, "total": len(rows), "source": "claude_agent"})
@@ -472,6 +505,10 @@ class Chat:
             busy = TmuxError(409, "Claude must be idle")
             busy.model_unchanged = True  # nothing was sent: the page keeps showing the model that is in use
             raise busy
+        if model is not None and models.engine_of(model) != "claude":
+            refused = TmuxError(409, "This chat runs on Claude: start a new chat to use a Google model")
+            refused.model_unchanged = True
+            raise refused
         # A level the model does not take is refused here, before the CLI is asked: the CLI would answer with its own error.
         target = model or self.meta.get("model") or self.current_model
         allowed_efforts = models.efforts_for_user(target)
@@ -586,7 +623,7 @@ class Hub:
             for info in procs:
                 if not self.connected:
                     return
-                if (info.get("meta") or {}).get("service") == "education":
+                if (info.get("meta") or {}).get("service") in SERVICES:
                     continue
                 await self.adopt(info)
 
@@ -606,7 +643,7 @@ class Hub:
             chat.ended(None)
             chat = None
         if chat is None:
-            chat = Chat(self, name, info.get("cwd") or "", info.get("meta") or {}, info.get("pid"))
+            chat = chat_class(info.get("meta") or {})(self, name, info.get("cwd") or "", info.get("meta") or {}, info.get("pid"))
             self.chats[name] = chat
             chat.ready = True
         chat.alive = bool(info.get("alive"))
@@ -638,7 +675,10 @@ class Hub:
                 if chat is None:
                     continue
                 if message.get("ev") == "line":
-                    chat.apply(message["seq"], message.get("d", "out"), message.get("line", ""))
+                    try:
+                        chat.apply(message["seq"], message.get("d", "out"), message.get("line", ""))
+                    except Exception:
+                        log.exception("could not apply a line of %s", message.get("name"))
                 elif message.get("ev") == "exit":
                     chat.ended(message.get("code"))
                 elif message.get("ev") == "gap":
@@ -696,7 +736,7 @@ class Hub:
     def visible(self, all_users=False):
         return [
             c for c in self.chats.values()
-            if c.meta.get("service") != "education"
+            if c.meta.get("service") not in SERVICES
             and (all_users or users.owns_session(c.meta.get("owner", "")))
         ]
 
@@ -704,7 +744,7 @@ class Hub:
         reply = await self.call({"op": "spawn", "name": name, "argv": argv, "cwd": cwd, "env": env, "meta": meta})
         if not reply.get("ok"):
             raise TmuxError(500 if reply.get("error") != "already running" else 409, "Claude could not be started: " + str(reply.get("error")))
-        chat = Chat(self, name, cwd, meta, reply.get("pid"))
+        chat = chat_class(meta)(self, name, cwd, meta, reply.get("pid"))
         chat.ready = False
         self.chats[name] = chat
         await self.call({"op": "attach", "name": name, "after": 0})
@@ -726,6 +766,14 @@ class Hub:
         if not reply.get("ok") and reply.get("error") == "still running":
             raise TmuxError(504, "Claude did not stop in time; try again")
         self.chats.pop(name, None)
+
+
+def chat_class(meta):
+    """Claude's chat object, or the agy one for a process the portal started with `engine: agy` in its meta."""
+    if (meta or {}).get("engine") == "agy":
+        from .agy_chat import AgyChat
+        return AgyChat
+    return Chat
 
 
 hub = Hub()

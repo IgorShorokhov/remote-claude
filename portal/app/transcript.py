@@ -52,7 +52,7 @@ def _tool_text(content) -> str:
 def _args(name: str, data) -> str:
     if not isinstance(data, dict):
         return ""
-    for key in ("command", "file_path", "pattern", "path", "url", "query", "description", "prompt"):
+    for key in ("CommandLine", "Path", "AbsolutePath", "command", "file_path", "pattern", "path", "url", "query", "description", "prompt"):
         if isinstance(data.get(key), str):
             return data[key]
     return json.dumps(data, ensure_ascii=False)

@@ -22,6 +22,29 @@ ENV_KEYS = ('ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_CUSTOM_MODE
             'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL')
 
 
+# Models served by the agy CLI over ACP (agent_host runs `agy acp`); the id is the portal id, the 4th item is what agy expects.
+GOOGLE = (
+    ('gemini-4-neon', 'Gemini 4 Neon', ('low', 'medium', 'high', 'xhigh'), 'gemini-4-neon'),
+    ('gemini-4-carbon', 'Gemini 4 Carbon', ('low', 'medium', 'high'), 'gemini-4-carbon'),
+    ('gemini-4-hydrogen', 'Gemini 4 Hydrogen', ('low', 'medium', 'high', 'xhigh'), 'gemini-4-hydrogen'),
+    ('gemini-pro-orchestrator-neon', 'Orchestrator (Neon)', (), 'gemini-pro-orchestrator-neon'),
+    ('gemini-pro-orchestrator', 'Orchestrator (Carbon)', (), 'gemini-pro-orchestrator'),
+    ('gemini-pro-orchestrator-argon', 'Orchestrator (Argon)', (), 'gemini-pro-orchestrator-argon'),
+    ('agy:claude-opus-5-5', 'Opus 5.5 (Google)', ('low', 'medium', 'high'), 'claude-opus-5-5'),
+    ('agy:claude-sonnet-5-5', 'Sonnet 5.5 (Google)', ('low', 'medium', 'high'), 'claude-sonnet-5-5'),
+)
+GOOGLE_IDS = {row[0]: row for row in GOOGLE}
+
+
+def engine_of(value):
+    """Which process runs a model: `agy` for the Google families, `claude` for everything else."""
+    return 'agy' if isinstance(value, str) and value in GOOGLE_IDS else 'claude'
+
+
+def agy_model_id(value: str | None) -> str | None:
+    return GOOGLE_IDS[value][3] if value in GOOGLE_IDS else value
+
+
 def valid(value):
     return isinstance(value, str) and MODEL_RE.fullmatch(value) is not None and not value.lower().startswith(('sk-', 'token', 'password'))
 
@@ -35,6 +58,8 @@ def observed(value):
 
 
 def label(value):
+    if value in GOOGLE_IDS:
+        return GOOGLE_IDS[value][1]
     if value in (None, 'default'):
         return 'Model not saved'
     if value == OPUSPLAN:
@@ -83,10 +108,18 @@ def catalog():
     def add(value, source):
         value = canonical(value)
         if valid(value) and value != 'default':
-            rows.setdefault(value, {'id': value, 'label': label(value), 'source': source, **({'note': NOTES[value]} if value in NOTES else {})})
+            rows.setdefault(value, {
+                'id': value, 'label': label(value), 'source': source,
+                'engine': 'claude', 'group': 'Anthropic', 'efforts': list(efforts_for(value)),
+                **({'note': NOTES[value]} if value in NOTES else {}),
+            })
 
     for alias in ALIASES + (OPUSPLAN,):
         add(alias, 'alias')
+    for ident in GOOGLE_IDS:
+        add(ident, 'agy')
+        if ident in rows:
+            rows[ident].update(engine='agy', group='Google', efforts=list(GOOGLE_IDS[ident][2]))
     for data, source in ((user, 'user_settings'), (managed, 'managed_settings')):
         if isinstance(data.get('env'), dict):
             environment.update({k: data['env'][k] for k in ENV_KEYS if k in data['env']})
@@ -97,7 +130,7 @@ def catalog():
         add(environment.get(key), 'environment')
     restriction = managed.get('availableModels', user.get('availableModels'))
     if isinstance(restriction, list):
-        allowed = {canonical(v) for v in restriction if valid(v)}
+        allowed = {canonical(v) for v in restriction if valid(v)} | set(GOOGLE_IDS)
         rows = {k: v for k, v in rows.items() if k in allowed}
     default = environment.get('ANTHROPIC_MODEL') or managed.get('model') or user.get('model') or environment.get('ANTHROPIC_DEFAULT_MODEL')
     return {'models': list(rows.values()), 'preferred': DEFAULT,
@@ -134,12 +167,16 @@ def efforts_for(model) -> tuple:
     value = canonical(model) if isinstance(model, str) else None
     if value == OPUSPLAN:
         return ALL_EFFORTS
+    if value in GOOGLE_IDS:
+        return GOOGLE_IDS[value][2]
     return EFFORTS.get(value or '', ALL_EFFORTS)
 
 
 def fit_effort(model, effort) -> str:
     """The level to launch with: the asked one when the model takes it, else the nearest one it takes; a tie rounds up, never down."""
     levels = efforts_for(model)
+    if not levels:
+        return ''
     if effort in levels:
         return effort
     asked = ALL_EFFORTS.index(effort) if effort in ALL_EFFORTS else ALL_EFFORTS.index(DEFAULT_EFFORT)
@@ -155,8 +192,10 @@ def is_guest() -> bool:
 
 
 def allowed_for_user(value: str | None) -> bool:
-    """Guests may use Opus, Opus Plan Mode, Sonnet, Haiku, and Auto; Fable stays owner-only."""
+    """Guests may use Opus, Opus Plan Mode, Sonnet, Haiku, Auto, and agy models; Fable stays owner-only."""
     if not is_guest() or value in (None, 'default', 'auto'):
+        return True
+    if value in GOOGLE_IDS:
         return True
     canon = canonical(value)
     if not isinstance(canon, str):
@@ -179,7 +218,7 @@ def clamp_model_for_user(value: str | None) -> str:
 
 def efforts_for_user(model) -> tuple:
     levels = efforts_for(model)
-    if not is_guest():
+    if not levels or not is_guest():
         return levels
     filtered = tuple(level for level in levels if level in GUEST_EFFORTS)
     return filtered or GUEST_EFFORTS
@@ -187,6 +226,8 @@ def efforts_for_user(model) -> tuple:
 
 def fit_effort_for_user(model, effort) -> str:
     levels = efforts_for_user(model)
+    if not levels:
+        return ''
     if effort in levels:
         return effort
     asked = ALL_EFFORTS.index(effort) if effort in ALL_EFFORTS else ALL_EFFORTS.index(DEFAULT_EFFORT)
@@ -228,9 +269,24 @@ def merge_rows(cli_rows: list[dict]) -> list[dict]:
         row = {'id': ident, 'label': entry.get('displayName') or ident, 'position': len(rows) + 1, 'enabled': True}
         if ident != 'default':
             row['efforts'] = list(efforts_for(ident))
+            row['engine'] = 'claude'
+            row['group'] = 'Anthropic'
         rows.append(row)
-    for ident, label in EXTRA:
+    if not cli_rows:
+        for ident in ALIASES + (OPUSPLAN,):
+            if ident not in seen:
+                seen.add(ident)
+                row = {'id': ident, 'label': label(ident), 'position': len(rows) + 1, 'enabled': True,
+                       'efforts': list(efforts_for(ident)), 'engine': 'claude', 'group': 'Anthropic'}
+                if ident in NOTES:
+                    row['note'] = NOTES[ident]
+                rows.append(row)
+    for ident, text in EXTRA:
         if ident not in seen:
             seen.add(ident)
-            rows.append({'id': ident, 'label': label, 'position': len(rows) + 1, 'enabled': True, 'efforts': list(efforts_for(ident))})
+            rows.append({'id': ident, 'label': text, 'position': len(rows) + 1, 'enabled': True,
+                         'efforts': list(efforts_for(ident)), 'engine': 'claude', 'group': 'Anthropic'})
+    for ident, text, levels, _ in GOOGLE:
+        rows.append({'id': ident, 'label': text, 'position': len(rows) + 1, 'enabled': True,
+                     'efforts': list(levels), 'engine': 'agy', 'group': 'Google'})
     return rows

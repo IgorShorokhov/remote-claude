@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from .config import PORTAL_ALT_HOSTS, PORTAL_HOST, ROLES_FILE, STATIC_DIR, USERS_FILE, WEB_DIST_DIR
-from . import accounts, browser_bridge, connectors, education_ai, features, chats, config, devices, ext, identity, limits, memory_job, notify, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, ubuntu, usage, users, vpn
+from . import accounts, agentctl, agy_chat, browser_bridge, connectors, discipline, education_ai, features, chats, config, devices, ext, identity, limits, memory_job, notify, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, ubuntu, usage, users, vpn
 from .api import build_router
 from .history import HistoryIndex
 from .roles import RolesStore
@@ -117,7 +117,7 @@ def render_sw() -> bytes:
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    async with presence.lifespan(app), browser_bridge.lifespan(app), usage.lifespan(), limits.lifespan():
+    async with presence.lifespan(app), browser_bridge.lifespan(app), usage.lifespan(), agy_chat.usage_lifespan(agentctl.hub), discipline.lifespan(), limits.lifespan():
         yield
 
 
@@ -146,6 +146,7 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
     app.include_router(personal.build_router(identity.common, memory_job.status))
     app.include_router(prefs.build_router())
     app.include_router(notify.build_router())
+    app.include_router(discipline.build_router())
     app.include_router(connectors.build_router())
     app.include_router(speech.build_router())
     from . import backup_agent, backup_opencode

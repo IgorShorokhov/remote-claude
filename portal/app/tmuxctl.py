@@ -6,7 +6,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import agentctl, config, fsroots, identity, ownership, temporary, users
+from . import agentctl, config, fsroots, identity, models, ownership, temporary, users
 from .errors import TmuxError
 
 NAME_NEW_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
@@ -344,6 +344,16 @@ async def _create_agent(name, cwd, command, tag, model, effort, who, task_scale=
             await asyncio.to_thread(ownership.claim, tag)
         except (OSError, ValueError):
             raise TmuxError(503, "could not save chat ownership")
+    if models.engine_of(model) == "agy":
+        from . import agy_chat
+        _recent_claude[name] = time.monotonic()
+        try:
+            await agentctl.hub.ensure()
+            await agy_chat.start(agentctl.hub, name, str(real), who, tag, model, effort, {"task_scale": task_scale} if task_scale else None)
+        except TmuxError:
+            _recent_claude.pop(name, None)
+            raise
+        return
     try:
         argv = identity.with_agent_identity(command, who, task_scale=task_scale)
     except OSError:

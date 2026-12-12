@@ -2,6 +2,8 @@
 import re
 from typing import NamedTuple
 
+from . import models
+
 
 class Tokens(NamedTuple):
     input: int = 0
@@ -69,6 +71,8 @@ def model_id(raw):
 
 
 def model_label(mid):
+    if mid in models.GOOGLE_IDS:
+        return models.label(mid)
     if mid not in RATES:
         return mid
     _, family, *version = mid.split('-')

@@ -460,6 +460,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
             if sid in live and (live[sid]['claude'] or live[sid]['starting']):
                 raise HTTPException(409, 'Change the running model through Claude controls')
             try:
+                previous = await asyncio.to_thread(chat_models.snapshot, sid, records)
+                has_history = await asyncio.to_thread(agentctl.chat_has_history, sid)
                 if body.model == decision.AUTO:
                     if not decision.available():
                         raise HTTPException(400, 'Auto is not available: no decision key is set')
@@ -468,20 +470,33 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     if not models.allowed_for_user(body.model):
                         raise HTTPException(403, 'Fable models are only available to the portal owner')
                     model = await asyncio.to_thread(models.validate, body.model)
-                previous = await asyncio.to_thread(chat_models.snapshot, sid, records)
+                if has_history and model != decision.AUTO:
+                    existing_engine = (records.get(sid) or {}).get('engine') or models.engine_of(previous.get('model'))
+                    if models.engine_of(model) != existing_engine:
+                        raise HTTPException(409, 'Start a new chat to switch between Claude and Google models')
                 # Effort belongs to the chat, not to a model family: it stays when the model changes, and Auto chooses its own.
                 if model == decision.AUTO:
                     effort = None
                 else:
                     if body.effort is not None and body.effort not in chat_models.EFFORTS:
                         raise HTTPException(400, 'bad effort')
-                    if body.effort is not None and body.effort not in models.efforts_for_user(model):
+                    if models.is_guest() and body.effort is not None and body.effort not in models.GUEST_EFFORTS:
                         raise HTTPException(403, 'Effort levels above high are only available to the portal owner')
-                    asked = body.effort or previous.get('effort') or models.DEFAULT_EFFORT
-                    effort = models.fit_effort_for_user(model, asked)
+                    allowed_efforts = models.efforts_for_user(model)
+                    if not allowed_efforts:
+                        effort = None
+                    else:
+                        if body.effort is not None and body.effort not in allowed_efforts:
+                            raise HTTPException(400, f'{models.label(model)} does not take the {body.effort} effort level')
+                        asked = body.effort or previous.get('effort') or models.DEFAULT_EFFORT
+                        effort = models.fit_effort_for_user(model, asked) or None
+                extra = {}
+                if not has_history:
+                    extra['acp'] = None
+                    extra['engine'] = models.engine_of(model) if model != decision.AUTO else None
                 await asyncio.to_thread(chat_lifecycle.save, sid, False, item['cwd'], item['modified'],
                                         model=model, model_source='selected', model_saved_at=time.time(),
-                                        effort=effort, effort_model=model, effort_source='selected')
+                                        effort=effort, effort_model=model, effort_source='selected', **extra)
             except tmuxctl.TmuxError as e:
                 raise _tm(e)
         return {'id': sid, 'model': model, 'effort': effort}
@@ -706,16 +721,20 @@ def build_router(history: HistoryIndex) -> APIRouter:
                         await asyncio.to_thread(temporary.purge, config.HISTORY_DIR, sid)
                     except OSError:
                         raise HTTPException(503, "Could not clear the previous message; try again")
+                    await asyncio.to_thread(chat_lifecycle.save, sid, False, str(cwd), item.get("modified", time.time()),
+                                            acp=None, engine=None, **({"temporary": True} if is_temp else {}))
                 name = session_name(sid)
                 path = await asyncio.to_thread(transcript.locate, config.HISTORY_DIR, sid)
-                effort = models.fit_effort_for_user(model, picked['effort'] if picked else remembered.get('effort') or models.DEFAULT_EFFORT)
+                effort = (models.fit_effort_for_user(model, picked['effort'] if picked else remembered.get('effort') or models.DEFAULT_EFFORT)
+                          or None)
                 strategy = picked.get('strategy') if picked else remembered.get('strategy')
                 command = build_command(sid, model, effort, path)
                 await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort,
                                      **({'task_scale': strategy} if strategy in identity.VALID_SCALES else {}))
                 await asyncio.to_thread(chat_lifecycle.save, sid, True, str(cwd), item.get("modified", time.time()),
                                         model=model, model_source='auto' if picked else 'launch_requested', model_saved_at=time.time(),
-                                        effort=effort, effort_model=model, **({"temporary": True} if is_temp else {}),
+                                        effort=effort, effort_model=model, engine=models.engine_of(model),
+                                        **({"temporary": True} if is_temp else {}),
                                         **({'auto': picked['source']} if picked else {}),
                                         **({'strategy': strategy} if strategy in identity.VALID_SCALES else {}))
             except pcguard.PcError as e:
@@ -801,7 +820,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     await asyncio.to_thread(
                         chat_lifecycle.save, sid, False, str(cwd), time.time(),
                         temporary=True, model=decision.AUTO, model_source="auto", model_saved_at=time.time(),
-                        effort=None, auto=None,
+                        effort=None, auto=None, acp=None, engine=None,
                     )
                     return {"id": sid, "cleared": True, "name": None, "started": False, "model": decision.AUTO, "effort": None}
                 if choice in (None, "default", decision.AUTO):
@@ -810,14 +829,18 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     safe_choice = models.clamp_model_for_user(choice) if models.is_guest() else choice
                     model = await asyncio.to_thread(models.validate, safe_choice)
                 saved_effort = remembered.get("effort") if remembered.get("model") == model and remembered.get("effort") in chat_models.EFFORTS else None
-                effort = models.fit_effort_for_user(model, saved_effort) if (saved_effort and models.is_guest()) else saved_effort
+                effort = (models.fit_effort_for_user(model, saved_effort) or None) if saved_effort else None
+                if not models.efforts_for_user(model):
+                    effort = None
+                await asyncio.to_thread(chat_lifecycle.save, sid, False, str(cwd), time.time(),
+                                        temporary=True, acp=None, engine=models.engine_of(model))
                 name = session_name(sid)
                 command = build_command(sid, model, effort, None)
                 await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort)
                 await asyncio.to_thread(
                     chat_lifecycle.save, sid, True, str(cwd), time.time(),
                     temporary=True, model=model, model_source="launch_requested", model_saved_at=time.time(),
-                    effort=effort, effort_model=model,
+                    effort=effort, effort_model=model, engine=models.engine_of(model),
                 )
             except pcguard.PcError as e:
                 raise HTTPException(e.status, e.detail)

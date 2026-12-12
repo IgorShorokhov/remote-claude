@@ -30,7 +30,6 @@ BRIDGE = Path(os.environ.get("PORTAL_ACCESS_BRIDGE", "/usr/local/sbin/agent-acce
 REQUEST_MAX = 64 * 1024
 LOG_KEEP = 300
 GATE = "/api/access/gate/chat"
-ANTIGRAVITY_GATE = "/api/access/gate/antigravity"
 BROWSER_GATE = "/api/access/gate/browser"
 EDUCATION_GATE = "/api/access/gate/education"
 EDUCATION_ROLES = ("student", "teacher")
@@ -48,14 +47,13 @@ SECTIONS = (
     ("rustvy", "Rustvy · OpenCode", "Both chat engines through the paid API, on the owner's Rustvy key", ("rustvy", "rustvy-opencode"), ("/api/rustvy", "/api/rustvy-opencode")),
     ("vpn", "VPN", "The server's VPN for Happ: subscription and setup steps", ("vpn",), ("/api/vpn",)),
     ("education", "Education", "Student and teacher portal at /education", (), (EDUCATION_GATE,)),
-    ("antigravity", "Antigravity", "Remote desktop with Google Antigravity IDE", ("antigravity",), (ANTIGRAVITY_GATE,)),
     ("browser", "Browser", "The server's Chrome remote desktop", ("browser",), (BROWSER_GATE,)),
     ("backup", "API Agent", "Backup API agent chats and commands", ("backup",), ("/api/backup", "/api/backup-opencode")),
     ("console", "Console", "Terminal shell sessions on the server", (), ("/api/consoles",)),
     ("pc", "PC", "Access to the owner's PC files", ("pc",), ("/api/pc",)),
     ("sync", "Sync", "File synchronization status and controls", ("sync",), ("/api/sync",)),
 )
-DEFAULT_CLOSED = frozenset({"antigravity", "browser", "backup", "console", "pc", "sync"})
+DEFAULT_CLOSED = frozenset({"browser", "backup", "console", "pc", "sync"})
 OWNER_ONLY = (
     ("ubuntu", "Ubuntu Server", "direct Ubuntu shell and desktop for server debugging"),
     ("access", "Access", "this page"),
@@ -372,10 +370,6 @@ def build_router(roles) -> APIRouter:
     @router.get("/gate/chat", status_code=204)
     def gate():
         # Caddy asks here before it serves the Chat desktop; a closed section has already been refused by the middleware.
-        return Response(status_code=204)
-
-    @router.get("/gate/antigravity", status_code=204)
-    def antigravity_gate():
         return Response(status_code=204)
 
     @router.get("/gate/browser", status_code=204)

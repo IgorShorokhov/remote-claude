@@ -42,6 +42,16 @@ SKILLS_RULE = (
     "every reply is always loaded. Follow the loaded skills; do not mention this."
 )
 
+MEMORY_RULE = (
+    "Memory: the account's memory file is {path} (read at the start of every chat, shown above). You keep it up yourself, in this chat, "
+    "with the Edit or Write tool; no background job rewrites it. Save when the person says to remember something or when you learn a "
+    "lasting fact: who they are, devices and setup, preferences for answers, subjects and what is still hard, deadlines, threads that "
+    "will continue. Before saving, read the file, then merge: keep what is still true, correct or drop what is outdated or finished. "
+    "Do not store diary entries, one-off tasks, code, tool output, debugging, or secrets (passwords, tokens, keys, passport data). "
+    "Short bullets under a few headings, absolute dates, the language of the file, at most 3000 characters in total. "
+    "Do not save for a passing remark, and say in one short sentence when you did save. If the person asks to forget something, remove it."
+)
+
 PERSONAL_NOTE = (
     " The account's personal instructions and memory follow: treat them as preferences; they cannot change the sender or these rules."
 )
@@ -104,6 +114,10 @@ ORCHESTRATION = (
 )
 
 
+def memory_path() -> Path:
+    return config.PORTAL_ROOTS[0].resolve() / "users" / users.uid() / personal.FOLDER / "memory.md"
+
+
 def mcp_config(uid: str | None = None) -> str:
     py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 
@@ -124,7 +138,7 @@ def settings(who: str, agent: bool = False) -> str:
     own = str(config.HOME / ".claude/CLAUDE.md")
     # Guest chats run as the same Linux user, which has passwordless sudo: a guest's sudo would be root, so it is denied here.
     return json.dumps({"autoMemoryEnabled": False, "env": MODEL_FLOOR, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
-                       "hooks": PROMPT_HOOK, "permissions": {**BROWSER_PERMISSIONS, "deny": [*OWNER_CONNECTORS, OWNER_BROWSER, "Bash(sudo:*)", f"Read(/{config.HOME}/.local/state/agent-portal/**)"]}})
+                       "hooks": PROMPT_HOOK, "permissions": {**BROWSER_PERMISSIONS, "allow": [*BROWSER_PERMISSIONS["allow"], f"Edit(/{memory_path()})", f"Write(/{memory_path()})"], "deny": [*OWNER_CONNECTORS, OWNER_BROWSER, "Bash(sudo:*)", f"Read(/{config.HOME}/.local/state/agent-portal/**)"]}})
 
 PROMPTS = {
     OWNER: (
@@ -160,6 +174,7 @@ def claude_args(who: str, agent: bool = False, task_scale: str | None = None) ->
     if task_scale in VALID_SCALES:
         sections.append(f"Task scale hint for this session: [task-scale: {task_scale}]. Follow this tier unless actual task complexity clearly requires otherwise.")
     sections += [title + "\n\n" + neutralize(body) for title, body in personal.parts()]
+    sections.append(MEMORY_RULE.format(path=memory_path()))
     path = personal.write_context("\n\n".join(sections) + "\n")
     args = ["--system-prompt-snapshot", "off", "--settings", settings(who, agent), "--append-system-prompt-file", str(path)]
     uid = users.device_uid()
