@@ -1,0 +1,1 @@
+import{t as e}from"./DesktopScreen-BSG_reY1.js";import{h as t}from"./index-ZyrftdOe.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`antigravity`,tab:t,active:r})}export{r as default};

@@ -87,7 +87,7 @@ TOOLS = [
          "ctrl+shift+t, win+r; on macOS cmd+c, cmd+tab.", {"keys": {"type": "string"}, "repeat": {"type": "integer", "minimum": 1, "maximum": 100}, **AFTER},
          ["keys"], "cu_key"),
     tool("screen_elements", "Names and exact click points of the buttons, fields and texts in the front window, in pixels of the latest "
-         "screenshot. Use it before clicking small or crowded controls. macOS with the Remote Claude app; elsewhere take a screenshot.",
+         "screenshot. Use it before clicking small or crowded controls. macOS and Windows with the Remote Claude app; elsewhere take a screenshot.",
          remote="cu_elements"),
     tool("screen_cursor", "Where the mouse pointer is, in pixels of the latest screenshot.", remote="cu_cursor"),
 ]

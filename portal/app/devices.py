@@ -19,6 +19,7 @@ from . import browser_bridge, config, ext
 AGENT_DIR = Path(__file__).with_name("pc_agent")
 DIST_DIR = Path(__file__).with_name("downloads")
 APP_SOURCES = Path(__file__).with_name("mac_app")
+WIN_APP_SOURCES = Path(__file__).with_name("win_app")
 EXTENSION_ZIP = DIST_DIR / "claude-browser-bridge.zip"
 TID_RE = re.compile(r"[0-9a-f]{8}")
 LISTED = (*browser_bridge.KINDS, "app")
@@ -93,7 +94,34 @@ def render(template: str, portal: str) -> str:
 
 
 def windows_setup(portal: str) -> bytes:
-    return render("setup_windows.cmd", portal).replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii")
+    """A single-file installer that unpacks Remote Claude for Windows, fetches pinned Python and WebView2, compiles, and runs."""
+    python = json.loads((AGENT_DIR / "python-embed.json").read_text())
+    wv2 = json.loads((WIN_APP_SOURCES / "webview2.json").read_text())
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in ("Program.cs", "Elements.cs", "app.manifest"):
+            archive.writestr(name, (WIN_APP_SOURCES / name).read_bytes())
+        archive.writestr("portal_agent.py", agent_source())
+        icon = config.STATIC_DIR / "app" / "icon-512.png"
+        if icon.is_file():
+            archive.writestr("icon.png", icon.read_bytes())
+    text = (WIN_APP_SOURCES / "setup_windows.cmd").read_text()
+    others = " ".join(f"https://{host}" for host in ext.public_hosts() if f"https://{host}" != portal)
+    values = {
+        "@PORTAL@": portal,
+        "@ALTERNATES@": others,
+        "@FILES_B64@": base64.b64encode(packed.getvalue()).decode("ascii"),
+        "@PYTHON_AMD64_URL@": python["amd64"]["url"],
+        "@PYTHON_AMD64_SHA@": python["amd64"]["sha256"],
+        "@PYTHON_ARM64_URL@": python["arm64"]["url"],
+        "@PYTHON_ARM64_SHA@": python["arm64"]["sha256"],
+        "@WEBVIEW2_URL@": wv2["url"],
+        "@WEBVIEW2_SHA@": wv2["sha256"],
+        "@WEBVIEW2_BOOT_URL@": wv2["bootstrapper_url"],
+    }
+    for key, value in values.items():
+        text = text.replace(key, value)
+    return text.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii")
 
 
 def unix_setup(portal: str) -> bytes:
@@ -180,7 +208,7 @@ def build_router() -> APIRouter:
             raise HTTPException(400, "unknown portal address")
         origin = f"https://{via}" if via else portal_origin(request)
         if what == "windows":
-            return attachment(windows_setup(origin), "ClaudePortal-Setup.cmd")
+            return attachment(windows_setup(origin), "RemoteClaude-Setup.cmd")
         if what == "unix":
             return attachment(unix_setup(origin), "claude-portal-setup.sh", "text/x-shellscript")
         if what == "mac":

@@ -1,0 +1,82 @@
+name: windows-app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'portal/app/win_app/**'
+      - 'portal/app/pc_agent/**'
+      - 'portal/app/devices.py'
+      - '.github/workflows/windows-app.yml'
+  pull_request:
+    paths:
+      - 'portal/app/win_app/**'
+      - 'portal/app/pc_agent/**'
+      - 'portal/app/devices.py'
+      - '.github/workflows/windows-app.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch and verify WebView2 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cfg = Get-Content portal/app/win_app/webview2.json -Raw | ConvertFrom-Json
+          $dir = Join-Path $env:RUNNER_TEMP 'wv2'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $zip = Join-Path $dir 'wv2.zip'
+          Invoke-WebRequest -UseBasicParsing -Uri $cfg.url -OutFile $zip
+          $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($got -ne $cfg.sha256) { throw "WebView2 SHA mismatch: $got != $($cfg.sha256)" }
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+
+      - name: Compile RemoteClaude.exe and rc-elements.exe with .NET 4.x csc.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fw = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319'
+          $csc = Join-Path $fw 'csc.exe'
+          $wpf = Join-Path $fw 'WPF'
+          $wv = Join-Path $env:RUNNER_TEMP 'wv2\lib\net462'
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          & $csc /nologo /optimize+ /warnaserror+ /target:winexe `
+            ("/out:" + (Join-Path $out 'RemoteClaude.exe')) `
+            /win32manifest:portal/app/win_app/app.manifest `
+            /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll `
+            ("/r:" + (Join-Path $wv 'Microsoft.Web.WebView2.Core.dll')) `
+            ("/r:" + (Join-Path $wv 'Microsoft.Web.WebView2.WinForms.dll')) `
+            portal/app/win_app/Program.cs
+          if ($LASTEXITCODE -ne 0) { throw "RemoteClaude.exe compile failed: $LASTEXITCODE" }
+
+          & $csc /nologo /optimize+ /warnaserror+ /target:exe `
+            ("/out:" + (Join-Path $out 'rc-elements.exe')) `
+            ("/r:" + (Join-Path $wpf 'UIAutomationClient.dll')) `
+            ("/r:" + (Join-Path $wpf 'UIAutomationTypes.dll')) `
+            ("/r:" + (Join-Path $wpf 'WindowsBase.dll')) `
+            /r:System.Web.Extensions.dll `
+            portal/app/win_app/Elements.cs
+          if ($LASTEXITCODE -ne 0) { throw "rc-elements.exe compile failed: $LASTEXITCODE" }
+
+      - name: Smoke test rc-elements.exe and Windows installer packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $elem = Join-Path $env:RUNNER_TEMP 'out\rc-elements.exe'
+          $json = & $elem
+          if ($LASTEXITCODE -eq 0) {
+            $parsed = $json | ConvertFrom-Json
+            if ($null -eq $parsed.elements) { throw 'elements key missing' }
+          } elseif ($LASTEXITCODE -ne 1) {
+            throw "Unexpected rc-elements.exe exit code: $LASTEXITCODE"
+          }
+          python -m compileall -q portal/app/devices.py portal/app/pc_agent/portal_agent.py

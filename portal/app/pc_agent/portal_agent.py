@@ -42,7 +42,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.7"
+VERSION = "0.3.8"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WIN = sys.platform == "win32"
 MAC = sys.platform == "darwin"
@@ -1590,20 +1590,29 @@ def tool_cursor(args: dict) -> dict:
 
 def elements_helper() -> Path:
     named = os.environ.get("REMOTE_CLAUDE_ELEMENTS")
-    return Path(named) if named else Path.home() / "Applications" / "Remote Claude.app" / "Contents" / "MacOS" / "rc-elements"
+    if named:
+        return Path(named)
+    if WIN:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "RemoteClaude" / "rc-elements.exe"
+    return Path.home() / "Applications" / "Remote Claude.app" / "Contents" / "MacOS" / "rc-elements"
 
 
 def tool_elements(args: dict) -> dict:
     """Buttons, fields and texts of the front window as the system itself describes them, in pixels of the latest screenshot."""
     d = need_screen()
     helper = elements_helper()
-    if not MAC or not helper.is_file():
-        raise ToolError("screen_elements needs the Remote Claude app on a Mac (Computers tab of the portal). Use screen_screenshot instead.")
+    if not (MAC or WIN) or not helper.is_file():
+        raise ToolError("screen_elements needs the Remote Claude app on macOS or Windows (Computers tab of the portal). Use screen_screenshot instead.")
     try:
-        data = json.loads(subprocess.run([str(helper)], capture_output=True, timeout=20).stdout)
+        kw = {"capture_output": True, "timeout": 20}
+        if WIN:
+            kw["creationflags"] = 0x08000000
+        data = json.loads(subprocess.run([str(helper)], **kw).stdout)
         found = data["elements"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        raise ToolError("The elements could not be read. Allow Accessibility for Remote Claude, or use screen_screenshot.") from None
+        hint = "Allow Accessibility for Remote Claude, or use screen_screenshot." if MAC else "The elements could not be read. Use screen_screenshot instead."
+        raise ToolError(hint) from None
     scale = SHOT["scale"] or min(1.0, SCREEN_EDGE / max(d.size()))
     left, top = SHOT["origin"]
     rows = [f'{e["role"]} "{e["label"]}" at {round((e["x"] - left) * scale)},{round((e["y"] - top) * scale)}' for e in found]
@@ -2372,6 +2381,8 @@ def start_watcher(stop: threading.Event) -> None:
 def start_tray(stop: threading.Event) -> None:
     if not WIN:
         start_watcher(stop)
+        return
+    if os.environ.get("REMOTE_CLAUDE_HOSTED") == "1":
         return
 
     def run():
