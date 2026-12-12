@@ -27,8 +27,10 @@ TEXT_LIMIT = 4000
 MIN_CONFIDENCE = 0.35
 TIMEOUT = httpx.Timeout(6.0, connect=3.0)
 FALLBACK_MODEL = 'sonnet'
-AUTO_MODELS = ('sonnet', 'opus')
+AUTO_MODELS = ('auto', 'sonnet', 'opus')
 FALLBACK_EFFORT = 'low'
+FALLBACK_STRATEGY = 'direct'
+TOPIC_SHIFT_CONFIDENCE = 0.6
 KEY_RE = re.compile(r'[\x21-\x7e]{8,4096}')
 
 EFFORT_OPTIONS = {
@@ -38,9 +40,33 @@ EFFORT_OPTIONS = {
     'xhigh': 'The hardest requests: extensive step-by-step reasoning, many interdependent parts, and careful verification of every result.',
     'max': 'The extreme end: a proof, a security audit, a plan where one missed detail ruins the whole answer.',
 }
+MODEL_OPTIONS = {
+    'sonnet': 'Ordinary coding, small/medium edits, scripts, UI tweaks, explanations, Q&A, and routine tasks.',
+    'opus': 'Complex architecture, hard debugging, multi-part refactoring, formal math proofs, or security audits.',
+}
+STRATEGY_OPTIONS = {
+    'direct': 'Focused or sequential request (1-3 files, quick answer, single edit/command) best done directly without subagents.',
+    'subagents': 'Requires broad search across 10+ files/logs, parallel independent subtasks, or a second critical review.',
+    'workflow': 'Repetitive batch processing across 5+ items/modules or a multi-stage pipeline with cross-checking.',
+}
+SHIFT_OPTIONS = {
+    'same_task': 'Continuation, follow-up, refinement, or debugging of the same active task.',
+    'new_topic': 'A completely unrelated new topic or task where old context is no longer needed.',
+}
 QUESTIONS = {
     'effort': {'type': 'choice', 'criteria': EFFORT_OPTIONS,
                'instructions': 'How much reasoning effort does the request in the message deserve?'},
+    'strategy': {'type': 'choice', 'criteria': STRATEGY_OPTIONS,
+                 'instructions': 'What execution strategy best minimizes wasted tokens for this request?'},
+}
+QUESTIONS_WITH_MODEL = {
+    **QUESTIONS,
+    'model': {'type': 'choice', 'criteria': MODEL_OPTIONS,
+              'instructions': 'Should this request use Sonnet (everyday/fast) or Opus (hard architecture/reasoning)?'},
+}
+TOPIC_SHIFT_QUESTIONS = {
+    'shift': {'type': 'choice', 'criteria': SHIFT_OPTIONS,
+              'instructions': 'Is the new message a continuation of the previous task or an unrelated new topic?'},
 }
 INTRO = 'A person is starting a new chat with a coding assistant that works on their computer and server. This is their first message:\n\n'
 
@@ -184,17 +210,47 @@ def _full(alias: str) -> str:
 
 
 def pick(text: str, allowed: bool = True) -> dict:
-    """{'model': full model id, 'effort': low/medium/high/xhigh/max, 'source': 'decision' or 'default'}. Never raises."""
-    alias, effort, source = auto_model(), FALLBACK_EFFORT, 'default'
+    """{'model': full model id, 'effort': low..max, 'source': 'decision' or 'default', 'strategy': direct/subagents/workflow}. Never raises."""
+    configured = auto_model()
+    alias = FALLBACK_MODEL if configured == AUTO else configured
+    effort, strategy, source = FALLBACK_EFFORT, FALLBACK_STRATEGY, 'default'
     text = (text or '').strip()[:TEXT_LIMIT]
     key = read_key() if allowed and text else None
     if key:
+        questions = QUESTIONS_WITH_MODEL if configured == AUTO else QUESTIONS
         try:
-            answers = call(key, INTRO + text, QUESTIONS)
+            answers = call(key, INTRO + text, questions)
         except DecisionError as error:
             log.warning('Auto model choice fell back to the default: %s', error.kind)
         else:
             chosen_effort = _answer(answers, 'effort', EFFORT_OPTIONS)
             if chosen_effort:
                 effort, source = chosen_effort, 'decision'
-    return {'model': _full(alias), 'effort': effort, 'source': source}
+            chosen_strategy = _answer(answers, 'strategy', STRATEGY_OPTIONS)
+            if chosen_strategy:
+                strategy = chosen_strategy
+            if configured == AUTO:
+                chosen_model = _answer(answers, 'model', MODEL_OPTIONS)
+                if chosen_model:
+                    alias = chosen_model
+                    source = 'decision'
+    return {'model': _full(alias), 'effort': effort, 'source': source, 'strategy': strategy}
+
+
+def detect_topic_shift(prev_text: str, new_text: str) -> bool:
+    """True only when gemini-decision-1 confidently sees an unrelated new topic; never raises."""
+    key = read_key()
+    prev_clean = (prev_text or '').strip()[:1500]
+    new_clean = (new_text or '').strip()[:1500]
+    if not key or not prev_clean or not new_clean:
+        return False
+    prompt = f'Previous user task:\n{prev_clean}\n\nNew user message:\n{new_clean}'
+    try:
+        answers = call(key, prompt, TOPIC_SHIFT_QUESTIONS)
+    except DecisionError:
+        return False
+    item = answers.get('shift')
+    if not isinstance(item, dict) or item.get('choice') != 'new_topic':
+        return False
+    conf = item.get('confidence')
+    return not isinstance(conf, bool) and isinstance(conf, (int, float)) and conf >= TOPIC_SHIFT_CONFIDENCE

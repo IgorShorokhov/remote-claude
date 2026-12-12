@@ -32,8 +32,9 @@ async def touch(name):
 
 
 TAIL = 256 * 1024
-COMPACT_TOKENS = 100_000
-COMPACT_IDLE = 3600
+COMPACT_TOKENS = 80_000
+COMPACT_IDLE = 2700
+CACHE_HOT_WINDOW = 3300
 _compact_tried: dict[str, str] = {}
 
 
@@ -214,17 +215,16 @@ async def expire(item, sid, occupied):
     last = max(last, seen, item['created'], before[2] if before else 0)
     if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working):
         return
+    idle = now - last
     limit = await asyncio.to_thread(prefs.idle_seconds)
-    quiet = now - last > (COMPACT_IDLE if limit is None else min(limit, COMPACT_IDLE))
-    marker = await asyncio.to_thread(compaction_due, sid) if quiet else None
+    hot = idle <= CACHE_HOT_WINDOW
+    want_compact = hot and (idle > COMPACT_IDLE or (limit is not None and idle > limit))
+    marker = await asyncio.to_thread(compaction_due, sid) if want_compact else None
     if marker is not None:
-        if now - last > COMPACT_IDLE:
-            _compact_tried[sid] = marker
-            if await start_compaction(name):
-                return
-        elif limit is not None and now - last > limit:
-            return  # a big chat stays awake until it can be compacted
-    if limit is None or now - last <= limit:
+        _compact_tried[sid] = marker
+        if await start_compaction(name):
+            return
+    if limit is None or idle <= limit:
         return
     if before != await asyncio.to_thread(file_stamp, sid):
         return

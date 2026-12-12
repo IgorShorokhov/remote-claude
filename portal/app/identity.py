@@ -85,18 +85,22 @@ OWNER_PERMISSIONS = {"allow": ["Bash", "Read", "Edit", "Write", "NotebookEdit", 
                      "deny": list(OWNER_CONNECTORS)}
 
 
-# The owner decided (decision 277): nothing runs on Haiku. The alias is remapped, which also covers the built-in agents that name it.
-MODEL_FLOOR = {"ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-sonnet-5-5", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+# claude.ai connectors are disabled here (decision 279); Haiku is allowed strictly for simple read-only lookups without skills (decision 294).
+MODEL_FLOOR = {"ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+VALID_SCALES = ("direct", "subagents", "workflow")
 
 ORCHESTRATION = (
-    "Helpers (subagents and dynamic workflows): the people here do not write tasks for helpers or workflow scripts, so you decide and "
-    "write them yourself. Do small and sequential work yourself. Use subagents for independent parts that can run side by side, for "
-    "broad searches and for a second check of an important result. Use a dynamic workflow when the same step has to run over many items "
-    "or results need cross-checking; the account holder opts into this, but say in one plain sentence what it will do and that it spends "
-    "much more of the limit, and keep it as small as the job allows. Never use Haiku: the lowest choice is Sonnet at low effort, for "
-    "simple lookups; use Sonnet medium or higher for real work and Opus for hard reasoning. Report in plain words what each helper did. "
-    "The page lets the person open each helper's work; when they send a correction or ask to stop one, pass it on with SendMessage, "
-    "stop it with TaskStop, or redo that part."
+    "Helpers (subagents and dynamic workflows): keep token overhead low. Always pick the smallest tier that fits the work:\n"
+    "1) Direct (default): do quick questions, focused edits (1-3 files), sequential debugging, and single commands/tests directly in the main chat "
+    "without spawning subagents (starting a subagent reloads the full prompt/tools and costs more than small work itself).\n"
+    "2) Subagents (usually 1-2 max): spawn only to isolate noisy exploration across 10+ files/logs, run 2+ genuinely independent tasks in parallel, "
+    "or get a second review of critical changes. Instruct each subagent to return a concise summary (at most 15-20 lines). Use Haiku ONLY for simple "
+    "read-only file/grep lookups, log scans, or mechanical checks that need no skills and no deep reasoning; never use Haiku for skills, complex edits, "
+    "or nuanced reasoning. Use Sonnet for implementation and skills; Opus for hard architecture, debugging, or security audits.\n"
+    "3) Dynamic workflow: use only for repetitive fan-out over 5+ items/files/modules or multi-stage cross-checking; before running, state in one plain "
+    "sentence what it will run and its approximate scope.\n"
+    "If the session includes a [task-scale: direct|subagents|workflow] hint, follow that tier unless actual scope clearly requires otherwise. "
+    "Report in plain words what each helper did; when the person corrects or stops a helper, forward with SendMessage, stop with TaskStop, or redo."
 )
 
 
@@ -151,8 +155,11 @@ def common(who: str | None = None, outbox: bool = True, skills: bool = True, wid
     return PROMPTS[who] + detail + SHARED_RULES + (SKILLS_RULE if skills else "") + (OUTBOX_HINT if outbox else "") + (WIDGETS_HINT if widgets else "") + PERSONAL_NOTE
 
 
-def claude_args(who: str, agent: bool = False) -> list[str]:
-    sections = [common(who), ORCHESTRATION] + [title + "\n\n" + neutralize(body) for title, body in personal.parts()]
+def claude_args(who: str, agent: bool = False, task_scale: str | None = None) -> list[str]:
+    sections = [common(who), ORCHESTRATION]
+    if task_scale in VALID_SCALES:
+        sections.append(f"Task scale hint for this session: [task-scale: {task_scale}]. Follow this tier unless actual task complexity clearly requires otherwise.")
+    sections += [title + "\n\n" + neutralize(body) for title, body in personal.parts()]
     path = personal.write_context("\n\n".join(sections) + "\n")
     args = ["--system-prompt-snapshot", "off", "--settings", settings(who, agent), "--append-system-prompt-file", str(path)]
     uid = users.device_uid()
@@ -160,12 +167,12 @@ def claude_args(who: str, agent: bool = False) -> list[str]:
     return args + ["--mcp-config", mcp_config(uid)] if who == OWNER or uid else args
 
 
-def with_identity(command: list[str], who: str) -> list[str]:
-    return [command[0], *claude_args(who), *command[1:]]
+def with_identity(command: list[str], who: str, task_scale: str | None = None) -> list[str]:
+    return [command[0], *claude_args(who, task_scale=task_scale), *command[1:]]
 
 
-def with_agent_identity(command: list[str], who: str) -> list[str]:
-    return [command[0], *claude_args(who, agent=True), *STREAM_FLAGS, *command[1:]]
+def with_agent_identity(command: list[str], who: str, task_scale: str | None = None) -> list[str]:
+    return [command[0], *claude_args(who, agent=True, task_scale=task_scale), *STREAM_FLAGS, *command[1:]]
 
 
 def neutralize(text: str) -> str:

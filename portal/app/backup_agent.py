@@ -375,7 +375,7 @@ class AutoCompactInput(BaseModel):
 
 class AutoModelInput(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    model: Literal['sonnet', 'opus']
+    model: Literal['auto', 'sonnet', 'opus']
 
 
 def build_router():

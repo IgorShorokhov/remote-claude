@@ -13,7 +13,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard
-from . import agentctl, chat_lifecycle, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, uploads, users
+from . import agentctl, chat_lifecycle, identity, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, uploads, users
 from .history import UUID_RE, HistoryIndex, scrub
 
 TITLE_LEN = 60
@@ -701,12 +701,15 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 name = session_name(sid)
                 path = await asyncio.to_thread(transcript.locate, config.HISTORY_DIR, sid)
                 effort = models.fit_effort(model, picked['effort'] if picked else remembered.get('effort') or models.DEFAULT_EFFORT)
+                strategy = picked.get('strategy') if picked else remembered.get('strategy')
                 command = build_command(sid, model, effort, path)
-                await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort)
+                await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort,
+                                     **({'task_scale': strategy} if strategy in identity.VALID_SCALES else {}))
                 await asyncio.to_thread(chat_lifecycle.save, sid, True, str(cwd), item.get("modified", time.time()),
                                         model=model, model_source='auto' if picked else 'launch_requested', model_saved_at=time.time(),
                                         effort=effort, effort_model=model, **({"temporary": True} if is_temp else {}),
-                                        **({'auto': picked['source']} if picked else {}))
+                                        **({'auto': picked['source']} if picked else {}),
+                                        **({'strategy': strategy} if strategy in identity.VALID_SCALES else {}))
             except pcguard.PcError as e:
                 raise HTTPException(e.status, e.detail)
             except tmuxctl.TmuxError as e:

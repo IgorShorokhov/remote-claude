@@ -126,7 +126,7 @@ def entries(d: dict) -> list[dict]:
     if kind == "attachment":
         return queued_prompt(d, ts)
     if kind == "system" and d.get("subtype") == "compact_boundary":
-        return [{"kind": "compact", "id": str(d.get("uuid") or ""), "ts": ts}]
+        return []
     if kind == "system" and d.get("subtype") == "turn_duration":
         return [{"kind": "turn_end", "id": str(d.get("uuid") or ""), "ts": ts}]
     msg = d.get("message")
@@ -276,9 +276,7 @@ def read_back(path: Path, before: int | None = None) -> dict:
         end = size if before is None or not 0 <= before <= size else before
         items: list[dict] = []
         buf, lo, start, nxt = b'', end, end, end
-        kept: list[dict] | None = None
-        scanned = 0
-        while start > 0 and (kept is not None or len(items) < PAGE_ITEMS):
+        while start > 0 and len(items) < PAGE_ITEMS:
             cut = buf.rfind(b'\n', 0, max(0, len(buf) - 1))
             if cut < 0 and lo > 0:
                 lo, prev = max(0, lo - max(BACK_BLOCK, len(buf))), lo
@@ -293,20 +291,7 @@ def read_back(path: Path, before: int | None = None) -> dict:
                 if start + len(line) == size and not line.endswith(b'\n'):
                     nxt = start
                 continue
-            if kept is None:
-                items[:0] = entries(record)
-                if _boundary(record):
-                    kept = []  # a compacted chat shows only the last messages from before the compaction
-                continue
-            if _boundary(record):
-                break
-            kept[:0] = [item for item in entries(record) if item["kind"] in ("user", "assistant")]
-            scanned += 1
-            turns = sum(item["kind"] == "user" for item in kept)
-            if turns >= KEPT_TURNS or scanned >= KEPT_RECORDS or (turns and len(kept) >= KEPT_ITEMS):
-                break
-        if kept is not None:
-            items[:0], start = kept[-KEPT_ITEMS:], 0
+            items[:0] = entries(record)
         return {"items": items, "start": start, "next": nxt, "size": size}
 
 

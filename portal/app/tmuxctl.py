@@ -230,9 +230,10 @@ async def create(
     tag: str | None = None,
     model: str | None = None,
     effort: str | None = None,
+    task_scale: str | None = None,
 ) -> None:
     async with _lock:
-        await _create_unlocked(name, cwd, start_claude, command, tag, model, effort)
+        await _create_unlocked(name, cwd, start_claude, command, tag, model, effort, task_scale)
 
 
 async def _create_unlocked(
@@ -243,6 +244,7 @@ async def _create_unlocked(
     tag: str | None = None,
     model: str | None = None,
     effort: str | None = None,
+    task_scale: str | None = None,
 ) -> None:
     who = identity.sender()
     items = await require_server(all_users=True)
@@ -256,7 +258,7 @@ async def _create_unlocked(
             raise TmuxError(409, f"The server is already running {len(running)} of {config.MAX_CLAUDE_TOTAL} Claude sessions. "
                                  "Try again when one goes to sleep.")
     if start_claude and config.CHAT_MODE == "agent":
-        await _create_agent(name, cwd, command or [config.CLAUDE_BIN], tag, model, effort, who)
+        await _create_agent(name, cwd, command or [config.CLAUDE_BIN], tag, model, effort, who, task_scale)
         return
     rc, out = await run(
         "new-session", "-d", "-s", esc(name), "-c", esc(cwd),
@@ -317,7 +319,7 @@ async def _create_unlocked(
                     _recent_claude.pop(name, None)
                     raise TmuxError(500, "could not save model choice")
         try:
-            text = shlex.join(identity.with_identity(command or [config.CLAUDE_BIN], who))
+            text = shlex.join(identity.with_identity(command or [config.CLAUDE_BIN], who, task_scale=task_scale))
         except OSError:
             _recent_claude.pop(name, None)
             await run("kill-session", "-t", f"={name}")
@@ -332,7 +334,7 @@ async def _create_unlocked(
             raise TmuxError(500, "Claude Code not started; slot released")
 
 
-async def _create_agent(name, cwd, command, tag, model, effort, who) -> None:
+async def _create_agent(name, cwd, command, tag, model, effort, who, task_scale=None) -> None:
     real = Path(os.path.realpath(cwd))
     inside = any(fsroots.inside(real, r) for r in fsroots.real_roots(config.PORTAL_ROOTS))
     if not (users.path_allowed(str(real)) and (inside or (real == Path(cwd) and fsroots.inside(real, config.HOME.resolve())))):
@@ -343,7 +345,7 @@ async def _create_agent(name, cwd, command, tag, model, effort, who) -> None:
         except (OSError, ValueError):
             raise TmuxError(503, "could not save chat ownership")
     try:
-        argv = identity.with_agent_identity(command, who)
+        argv = identity.with_agent_identity(command, who, task_scale=task_scale)
     except OSError:
         raise TmuxError(503, "Could not prepare the chat instructions; slot released")
     now = time.time()
