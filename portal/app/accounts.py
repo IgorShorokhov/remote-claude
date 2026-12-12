@@ -30,6 +30,8 @@ BRIDGE = Path(os.environ.get("PORTAL_ACCESS_BRIDGE", "/usr/local/sbin/agent-acce
 REQUEST_MAX = 64 * 1024
 LOG_KEEP = 300
 GATE = "/api/access/gate/chat"
+ANTIGRAVITY_GATE = "/api/access/gate/antigravity"
+BROWSER_GATE = "/api/access/gate/browser"
 EDUCATION_GATE = "/api/access/gate/education"
 EDUCATION_ROLES = ("student", "teacher")
 
@@ -46,13 +48,16 @@ SECTIONS = (
     ("rustvy", "Rustvy · OpenCode", "Both chat engines through the paid API, on the owner's Rustvy key", ("rustvy", "rustvy-opencode"), ("/api/rustvy", "/api/rustvy-opencode")),
     ("vpn", "VPN", "The server's VPN for Happ: subscription and setup steps", ("vpn",), ("/api/vpn",)),
     ("education", "Education", "Student and teacher portal at /education", (), (EDUCATION_GATE,)),
+    ("antigravity", "Antigravity", "Remote desktop with Google Antigravity IDE", ("antigravity",), (ANTIGRAVITY_GATE,)),
+    ("browser", "Browser", "The server's Chrome remote desktop", ("browser",), (BROWSER_GATE,)),
+    ("backup", "API Agent", "Backup API agent chats and commands", ("backup",), ("/api/backup", "/api/backup-opencode")),
+    ("console", "Console", "Terminal shell sessions on the server", (), ("/api/consoles",)),
+    ("pc", "PC", "Access to the owner's PC files", ("pc",), ("/api/pc",)),
+    ("sync", "Sync", "File synchronization status and controls", ("sync",), ("/api/sync",)),
 )
+DEFAULT_CLOSED = frozenset({"antigravity", "browser", "backup", "console", "pc", "sync"})
 OWNER_ONLY = (
-    ("backup", "API Agent", "runs commands on the server"),
-    ("console", "Console", "a shell on the server"),
-    ("browser", "Browser", "the server's own Chrome"),
-    ("pc", "PC", "the owner's computer"),
-    ("sync", "Sync", "the owner's file sync"),
+    ("ubuntu", "Ubuntu Server", "direct Ubuntu shell and desktop for server debugging"),
     ("access", "Access", "this page"),
 )
 GRANTABLE = tuple(s[0] for s in SECTIONS)
@@ -144,15 +149,15 @@ def education_only(email: str) -> bool:
     normalized = email.strip().lower()
     if normalized == owner() or not features.on("education"):
         return False
-    off = set(closed().get(normalized, []))
+    off = closed_for(normalized)
     if "education" in off:
         return False
     other = [s for s in GRANTABLE if s != "education" and (s == "code" or features.on(s))]
     return bool(other) and all(s in off for s in other)
 
 
-def closed() -> dict[str, list[str]]:
-    """{email: [closed section ids]}; re-read only when the file changes, since every request asks."""
+def _overrides() -> dict[str, tuple[set[str], set[str]]]:
+    """{email: (off_set, on_set)}; re-read only when sections.json changes."""
     path = folder() / "sections.json"
     try:
         info = path.stat()
@@ -163,10 +168,28 @@ def closed() -> dict[str, list[str]]:
     if stamp != _cache["stamp"]:
         data = read_json(path, {})
         accounts = data.get("accounts") if isinstance(data, dict) else None
-        _cache["off"] = {e: [s for s in v.get("off", []) if s in GRANTABLE]
-                         for e, v in (accounts if isinstance(accounts, dict) else {}).items() if isinstance(v, dict)}
+        parsed: dict[str, tuple[set[str], set[str]]] = {}
+        for e, v in (accounts if isinstance(accounts, dict) else {}).items():
+            if not isinstance(v, dict):
+                continue
+            off_set = {s for s in v.get("off", []) if s in GRANTABLE}
+            on_set = {s for s in v.get("on", []) if s in GRANTABLE}
+            parsed[e] = (off_set, on_set)
+        _cache["off"] = parsed
         _cache["stamp"] = stamp
     return _cache["off"]
+
+
+def closed_for(email: str) -> set[str]:
+    normalized = email.strip().lower()
+    if normalized == owner():
+        return set()
+    off_set, on_set = _overrides().get(normalized, (set(), set()))
+    return (set(DEFAULT_CLOSED) - on_set) | off_set
+
+
+def closed() -> dict[str, list[str]]:
+    return {e: sorted(closed_for(e)) for e in _overrides()}
 
 
 def section_of(path: str) -> str | None:
@@ -178,18 +201,24 @@ def section_of(path: str) -> str | None:
     return None
 
 
+def section_denied(email: str, sid: str) -> bool:
+    if email.strip().lower() == owner():
+        return False
+    return sid in closed_for(email)
+
+
 def denied(email: str, path: str) -> bool:
     """True when the request belongs to a section closed for this account; the owner is never closed out."""
-    if email == owner():
+    if email.strip().lower() == owner():
         return False
     sid = section_of(path)
-    return sid is not None and sid in closed().get(email, [])
+    return sid is not None and sid in closed_for(email)
 
 
 def allowed_tabs(email: str, tabs: list[str]) -> list[str]:
-    if email == owner():
+    if email.strip().lower() == owner():
         return tabs
-    off = set(closed().get(email, []))
+    off = closed_for(email)
     return [t for t in tabs if TAB_SECTION.get(t) not in off]
 
 
@@ -273,33 +302,39 @@ def build_router(roles) -> APIRouter:
 
     def view():
         rows = roster(roles.path)
-        off = closed()
         waiting = pending()
         change = waiting.get("change") if waiting else None
-        accounts = [entry(r[0], r[1], r[2] if len(r) > 2 else None, off.get(r[0], []),
+        accounts = [entry(r[0], r[1], r[2] if len(r) > 2 else None, closed_for(r[0]),
                           change if change and change.get("email") == r[0] else None) for r in rows]
         if change and change.get("kind") == "add" and all(a["email"] != change.get("email") for a in accounts):
-            accounts.append(entry(change["email"], "user", None, off.get(change["email"], []), change))
+            accounts.append(entry(change["email"], "user", None, closed_for(change["email"]), change))
         accounts.sort(key=lambda a: (not a["owner"], a["email"]))
         return {"accounts": accounts,
-                "sections": [{"id": s[0], "title": s[1], "about": s[2]} for s in SECTIONS if s[0] == "code" or features.on(s[0])],
+                "sections": [{"id": s[0], "title": s[1], "about": s[2], "default_open": s[0] not in DEFAULT_CLOSED} for s in SECTIONS if s[0] == "code" or features.on(s[0])],
                 "owner_only": [{"id": s[0], "title": s[1], "about": s[2]} for s in OWNER_ONLY if features.on(s[0])],
                 "bridge": {"installed": BRIDGE.exists(), "pending": waiting, "result": read_json(folder() / "result.json", None)},
                 "log": journal()}
 
-    def store(email: str, wanted: dict[str, bool]) -> list[str]:
+    def store(email: str, wanted: dict[str, bool]) -> set[str]:
         unknown = [s for s in wanted if s not in GRANTABLE]
         if unknown:
             raise HTTPException(400, f"Section {unknown[0]} cannot be granted")
         data = read_json(folder() / "sections.json", {})
         if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
             data = {"accounts": {}}
-        off = set(data["accounts"].get(email, {}).get("off", []))
-        for sid, on in wanted.items():
-            (off.discard if on else off.add)(sid)
-        data["accounts"][email] = {"off": sorted(off)}
+        cur = data["accounts"].get(email, {})
+        off = set(cur.get("off", [])) if isinstance(cur, dict) else set()
+        on = set(cur.get("on", [])) if isinstance(cur, dict) else set()
+        for sid, enabled in wanted.items():
+            if sid in DEFAULT_CLOSED:
+                (on.add if enabled else on.discard)(sid)
+                off.discard(sid)
+            else:
+                (off.discard if enabled else off.add)(sid)
+                on.discard(sid)
+        data["accounts"][email] = {"off": sorted(off), "on": sorted(on)}
         write_json(folder() / "sections.json", data)
-        return sorted(off)
+        return (set(DEFAULT_CLOSED) - on) | off
 
     def submit(by: str, kind: str, email: str, rows: list[list[str]]) -> dict:
         if pending():
@@ -337,6 +372,14 @@ def build_router(roles) -> APIRouter:
     @router.get("/gate/chat", status_code=204)
     def gate():
         # Caddy asks here before it serves the Chat desktop; a closed section has already been refused by the middleware.
+        return Response(status_code=204)
+
+    @router.get("/gate/antigravity", status_code=204)
+    def antigravity_gate():
+        return Response(status_code=204)
+
+    @router.get("/gate/browser", status_code=204)
+    def browser_gate():
         return Response(status_code=204)
 
     @router.get("/gate/education", status_code=204)
@@ -402,10 +445,10 @@ def build_router(roles) -> APIRouter:
             if member_id(email) in ids:
                 raise HTTPException(409, "This account id is already taken")
             request_ = submit(actor(request), "add", email, rows + [[email, "user", member_id(email)]])
-            store(email, {s: body.sections.get(s, True) for s in GRANTABLE})
+            store(email, {s: body.sections.get(s, s not in DEFAULT_CLOSED) for s in GRANTABLE})
             if body.education is not None and (body.education.role is not None or body.education.name is not None):
                 store_education(email, body.education.role, body.education.name)
-            shut = [s for s in GRANTABLE if not body.sections.get(s, True)]
+            shut = [s for s in GRANTABLE if not body.sections.get(s, s not in DEFAULT_CLOSED)]
             note(actor(request), email, "sign-in requested" + (" without " + ", ".join(shut) if shut else " with every section"))
         return {"request": request_["id"]}
 

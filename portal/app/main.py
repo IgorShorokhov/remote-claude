@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from .config import PORTAL_ALT_HOSTS, PORTAL_HOST, ROLES_FILE, STATIC_DIR, USERS_FILE, WEB_DIST_DIR
-from . import accounts, browser_bridge, connectors, education_ai, features, chats, config, devices, ext, identity, limits, memory_job, notify, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, usage, users, vpn
+from . import accounts, browser_bridge, connectors, education_ai, features, chats, config, devices, ext, identity, limits, memory_job, notify, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, ubuntu, usage, users, vpn
 from .api import build_router
 from .history import HistoryIndex
 from .roles import RolesStore
@@ -154,6 +154,7 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
     app.include_router(rustvy.build_router())  # Rustvy: every account, on the provider's Claude models
     app.include_router(rustvy_opencode.build_router())
     app.include_router(education_ai.build_router())
+    app.include_router(ubuntu.build_router())
 
     @app.get("/api/health")
     async def health():
@@ -164,14 +165,19 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
         response.headers["Cache-Control"] = "no-store"
         info = request.scope["portal"]
         allowed = TABS_BY_ROLE[info["role"]]
-        allowed = [i for i in allowed if i != 'backup' or info['email'] == BACKUP_OWNER]
-        allowed = [i for i in allowed if i != 'access' or info['email'] == accounts.owner()]
-        allowed = accounts.allowed_tabs(info['email'], features.tabs(allowed))
+        allowed = [i for i in allowed if i not in ('access', 'ubuntu') or info['email'] == accounts.owner()]
+        allowed = features.tabs(allowed)
+        is_owner_admin = info["role"] == "admin" and info["email"] in (BACKUP_OWNER, accounts.owner())
+        if info["role"] != "admin":
+            allowed = accounts.allowed_tabs(info['email'], allowed)
+        elif not is_owner_admin and accounts.section_denied(info["email"], "backup"):
+            allowed = [i for i in allowed if i != "backup"]
         return {
             "addresses": ext.public_hosts(),
             "email": info["email"],
             "role": info["role"],
             "user": info.get("user"),
+            "console": info["email"] == accounts.owner() or not accounts.section_denied(info["email"], "console"),
             "tabs": [{"id": i, "title": t} for i, t in TABS if i in allowed],
             "features": sorted(features.enabled()),
         }

@@ -181,7 +181,9 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 i["status"] = "claude_detected" if i["claude"] else "process_not_detected"
         except tmuxctl.TmuxError as e:
             raise _tm(e)
-        if not is_admin(request):
+        email = (request.scope.get("portal") or {}).get("email", "")
+        from . import accounts
+        if not is_admin(request) and (not email or accounts.section_denied(email, "console")):
             items = [i for i in items if i["name"] in chat_names]
         items.sort(key=lambda i: i["name"])
         mine = {item['name'] for item in items} & names
@@ -195,7 +197,9 @@ def build_router(history: HistoryIndex) -> APIRouter:
 
     @r.post("/api/sessions", status_code=201)
     async def create_session(body: SessionIn, request: Request):
-        if not body.start_claude and not is_admin(request):
+        email = (request.scope.get("portal") or {}).get("email", "")
+        from . import accounts
+        if not body.start_claude and not is_admin(request) and (not email or accounts.section_denied(email, "console")):
             raise HTTPException(403, "Consoles are available to the owner only")
         if not tmuxctl.NAME_NEW_RE.fullmatch(body.name):
             raise HTTPException(400, "Name: a-z, 0-9, - or _, up to 24 chars.")

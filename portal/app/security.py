@@ -13,6 +13,7 @@ READ = frozenset({"GET", "HEAD"})
 BACKUP_OWNER = config.OWNER_EMAIL
 
 TABS = (
+    ("antigravity", "Antigravity"),
     ("chat", "Chat"),
     ("browser", "Browser"),
     ("code", "Code"),
@@ -27,20 +28,22 @@ TABS = (
     ("pc", "PC"),
     ("sync", "Sync"),
     ("vpn", "VPN"),
+    ("ubuntu", "Ubuntu Server"),
     ("access", "Access"),
     ("settings", "Settings"),
 )
-OWNER_TABS = frozenset({"browser", "backup", "pc", "sync", "access"})
-# Every account gets both engines; each engine keeps chats, folders and history per account.
+OWNER_TABS = frozenset({"ubuntu", "access"})
+# Every account gets both engines; grantable tabs default closed in accounts.DEFAULT_CLOSED unless opened by the owner.
 SHARED_TABS = frozenset({"rustvy"})
 TABS_BY_ROLE = {
     "admin": [t[0] for t in TABS],
-    # The paid Rustvy section includes both engines; the other owner-only tabs stay the owner's.
     "user": [t[0] for t in TABS if t[0] not in OWNER_TABS or t[0] in SHARED_TABS],
 }
-USER_API = ("/api/models", "/api/usage", "/api/sessions", "/api/chats", "/api/history",
-            "/api/prompts", "/api/prefs", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices", "/api/rustvy", "/api/rustvy-opencode")
+USER_API = ("/api/models", "/api/usage", "/api/sessions", "/api/chats", "/api/consoles", "/api/history",
+            "/api/prompts", "/api/prefs", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices",
+            "/api/rustvy", "/api/rustvy-opencode", "/api/backup", "/api/backup-opencode", "/api/pc", "/api/sync")
 USER_API_SUBPATHS = ("/api/personal", "/api/term")
+BACKUP_ADMIN_PATHS = frozenset({"/api/backup/auto-model", "/api/backup/auto-compact", "/api/backup/decision-key", "/api/backup/config"})
 
 PUBLIC_PATHS = frozenset({"/api/health", "/.well-known/assetlinks.json"})
 # The extension's sign-in carries its own secrets (device code, token, one-time ticket, signed cookie); /ext/verify only answers Caddy.
@@ -48,7 +51,7 @@ PUBLIC_EXT = frozenset({("POST", "/ext/device"), ("POST", "/ext/poll"), ("POST",
                         ("GET", "/ext/enter"), ("GET", "/ext/verify")})
 # The browser extension's socket proves itself with a browser-kind token in its first message (browser_bridge.py).
 PUBLIC_WS = frozenset({"/ext/bridge"})
-PUBLIC_GATES = frozenset({accounts.GATE, accounts.EDUCATION_GATE})
+PUBLIC_GATES = frozenset({accounts.GATE, accounts.EDUCATION_GATE, accounts.ANTIGRAVITY_GATE, accounts.BROWSER_GATE})
 EDUCATION_AI_PREFIX = "/api/education/ai/"
 RAW_UPLOAD = "/api/uploads/raw"
 RAW_UPLOAD_BACKUP = re.compile(r"/api/(?:backup|backup-opencode)/chats/[0-9a-f]{32}/uploads/raw")
@@ -76,7 +79,7 @@ def allowed_roles(method: str, path: str) -> frozenset[str]:
         # Caddy asks whether this account may open the shared Chat desktop (decision 229).
         if path in PUBLIC_GATES and method in READ:
             return ANY
-        if path == "/api/rustvy/config":
+        if path == "/api/rustvy/config" or path in BACKUP_ADMIN_PATHS:
             return ADMIN
         if any(path == prefix or path.startswith(prefix + "/") for prefix in USER_API) or any(path.startswith(prefix + "/") for prefix in USER_API_SUBPATHS):
             return ANY
@@ -166,9 +169,6 @@ class AuthMiddleware:
             await self._deny(kind, send, 401)
             return
         email = normalize_email(email)
-        if (path.startswith('/api/backup/') or path.startswith('/api/backup-opencode/')) and email != BACKUP_OWNER:
-            await self._deny(kind, send, 403)
-            return
         role = self.roles.role_for(email)
         if role is None:
             await self._deny(kind, send, 403)
@@ -185,8 +185,18 @@ class AuthMiddleware:
         if role not in allowed_roles(method, path):
             await self._deny(kind, send, 403)
             return
-        # Access management is the owner's alone; a section the owner closed for this account is refused (decision 229).
-        if (path.startswith("/api/access") and path not in PUBLIC_GATES and email != accounts.owner()) or accounts.denied(email, path) or features.blocked(path):
+        is_owner_admin = role == "admin" and email in (BACKUP_OWNER, accounts.owner())
+        if path in BACKUP_ADMIN_PATHS and not is_owner_admin:
+            await self._deny(kind, send, 403)
+            return
+        if (path == "/api/backup" or path.startswith("/api/backup/") or path == "/api/backup-opencode" or path.startswith("/api/backup-opencode/")) and not is_owner_admin and accounts.section_denied(email, "backup"):
+            await self._deny(kind, send, 403)
+            return
+        # Access and Ubuntu Server are the owner's alone; a closed grantable section is refused for other accounts (decision 229).
+        if ((path.startswith("/api/access") and path not in PUBLIC_GATES) or path == "/api/ubuntu" or path.startswith("/api/ubuntu/")) and email != accounts.owner():
+            await self._deny(kind, send, 403)
+            return
+        if (role != "admin" and accounts.denied(email, path)) or features.blocked(path):
             await self._deny(kind, send, 403)
             return
         if kind == "websocket" or method not in READ:

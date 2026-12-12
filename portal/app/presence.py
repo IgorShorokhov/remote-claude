@@ -13,13 +13,20 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
-from . import notify
+from . import accounts, notify
 from .security import TABS_BY_ROLE
 
 PRESENCE_PATH = Path('/run/agent-portal/presence.json')
 CONTROLLER_PATH = Path('/var/lib/agent-chrome-idle/state.json')
 MAX_BODY = 1024
 FIELDS = {'client_id', 'tab', 'visible', 'focused', 'last_input_ago_s'}
+
+
+def _allowed_tabs(info):
+    allowed = TABS_BY_ROLE[info['role']]
+    if info['role'] != 'admin':
+        allowed = accounts.allowed_tabs(info['email'], allowed)
+    return allowed
 
 
 class PresenceStore:
@@ -53,7 +60,7 @@ class PresenceStore:
             raise HTTPException(400, 'Invalid client')
         if not isinstance(tab, str) or tab not in TABS_BY_ROLE['admin']:
             raise HTTPException(400, 'Unknown tab')
-        if tab not in TABS_BY_ROLE[info['role']]:
+        if tab not in _allowed_tabs(info):
             raise HTTPException(403, 'Tab not allowed')
         if any(type(payload[k]) is not bool for k in ('visible', 'focused')) or type(ago) not in (int, float) or not 0 <= ago <= 86400 or not math.isfinite(ago):
             raise HTTPException(400, 'Invalid presence')
@@ -154,7 +161,7 @@ def build_router(store):
             raise HTTPException(503, 'Presence unavailable')
         notify.seen(request.scope['portal']['user'], payload['client_id'], payload['visible'] and payload['focused'])
         tabs = controller_tabs()
-        allowed = TABS_BY_ROLE[request.scope['portal']['role']]
+        allowed = _allowed_tabs(request.scope['portal'])
         return JSONResponse({'ok': True, 'tabs': {k: v for k, v in tabs.items() if k in allowed}}, headers={'Cache-Control': 'no-store'})
 
     @router.get('/api/presence/state')
