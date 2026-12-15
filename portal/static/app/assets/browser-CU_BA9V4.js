@@ -1,0 +1,1 @@
+import{t as e}from"./DesktopScreen-DP6DhafK.js";import{B as t}from"./index-6CKiMoUA.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`browser`,tab:t,active:r})}export{r as default};

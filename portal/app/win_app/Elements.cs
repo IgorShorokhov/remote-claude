@@ -24,6 +24,14 @@ namespace RemoteClaudeElements
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        private const int SM_XVIRTUALSCREEN = 76;
+        private const int SM_YVIRTUALSCREEN = 77;
+        private const int SM_CXVIRTUALSCREEN = 78;
+        private const int SM_CYVIRTUALSCREEN = 79;
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int nIndex);
+
         private static void EnableDpiAwareness()
         {
             try
@@ -97,11 +105,13 @@ namespace RemoteClaudeElements
             string title = "";
             try { title = root.Current.Name ?? ""; } catch { }
 
+            int screenW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            int screenH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             Rect screen = new Rect(
-                SystemParameters.VirtualScreenLeft,
-                SystemParameters.VirtualScreenTop,
-                SystemParameters.VirtualScreenWidth,
-                SystemParameters.VirtualScreenHeight);
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                screenW > 0 ? screenW : 65536,
+                screenH > 0 ? screenH : 65536);
 
             List<Dictionary<string, object>> found = new List<Dictionary<string, object>>();
             Queue<AutomationElement> queue = new Queue<AutomationElement>();
@@ -138,6 +148,8 @@ namespace RemoteClaudeElements
                             Rect box = info.BoundingRectangle;
                             if (!box.IsEmpty &&
                                 !double.IsNaN(box.X) && !double.IsNaN(box.Y) &&
+                                !double.IsNaN(box.Width) && !double.IsNaN(box.Height) &&
+                                !double.IsInfinity(box.X) && !double.IsInfinity(box.Y) &&
                                 !double.IsInfinity(box.Width) && !double.IsInfinity(box.Height) &&
                                 box.Width > 2 && box.Height > 2 &&
                                 screen.IntersectsWith(box))

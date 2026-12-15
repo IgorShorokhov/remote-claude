@@ -273,7 +273,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise HTTPException(400, "bad name")
         if agentctl.has(name):
             chat = agentctl.hub.get(name)
-            return {"prompt": chat.prompt() if chat in agentctl.hub.visible() else None}
+            mine = chat is not None and (chat in agentctl.hub.visible() or (chat.meta.get("service") == "focus" and users.owns_session(chat.meta.get("owner", ""))))
+            return {"prompt": chat.prompt() if mine else None}
         try:
             return {"prompt": await cli_prompt.current(name)}
         except tmuxctl.TmuxError:

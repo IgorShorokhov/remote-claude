@@ -163,11 +163,12 @@ def push(uid: str, title: str, body: str, url: str, tag: str, even_if_watching=F
             sent += 1
         else:
             log.warning("the push service refused a notification: %s", status)
+    log.info("notification %s: accepted by %d of %d devices", tag.split("-")[0], sent, len(found))
     return sent
 
 
-def later(uid: str, title: str, body: str, url: str, tag: str) -> None:
-    threading.Thread(target=push, args=(uid, title, body, url, tag), name="notify", daemon=True).start()
+def later(uid: str, title: str, body: str, url: str, tag: str, even_if_watching=False) -> None:
+    threading.Thread(target=push, args=(uid, title, body, url, tag, even_if_watching), name="notify", daemon=True).start()
 
 
 class Device(BaseModel):
@@ -180,7 +181,7 @@ def build_router() -> APIRouter:
 
     @router.get("")
     def overview(endpoint: str = ""):
-        return {"key": public_key(), "subscribed": endpoint in devices(users.uid())}
+        return {"key": public_key(), "subscribed": endpoint in devices(users.uid()), "devices": len(devices(users.uid()))}
 
     @router.post("")
     def subscribe(body: Device):

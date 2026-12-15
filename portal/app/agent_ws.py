@@ -9,7 +9,7 @@ import json
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from . import agentctl, chat_namer, chat_runtime, config, identity, limits
+from . import agentctl, chat_namer, chat_runtime, config, identity, limits, users
 from .errors import TmuxError
 
 MAX_MESSAGE = 16372
@@ -33,7 +33,8 @@ def state_event(chat):
 async def bridge(ws: WebSocket, name: str) -> None:
     global _active
     chat = agentctl.hub.get(name)
-    if chat is None or chat not in agentctl.hub.visible():
+    focus = chat is not None and chat.meta.get("service") == "focus" and users.owns_session(chat.meta.get("owner", ""))
+    if chat is None or (chat not in agentctl.hub.visible() and not focus):
         await ws.close(code=1008)
         return
     if _active >= config.MAX_TERM_CLIENTS:
@@ -93,7 +94,8 @@ async def bridge(ws: WebSocket, name: str) -> None:
                     continue
                 try:
                     await chat.say(identity.neutralize(body.replace("\r\n", "\n").replace("\r", "\n")))
-                    await chat_namer.on_message(chat.meta.get("sid") or chat.session_id, body, chat.name)
+                    if not focus:
+                        await chat_namer.on_message(chat.meta.get("sid") or chat.session_id, body, chat.name)
                 except TmuxError as error:
                     await ws.send_json({"v": 1, "type": "code_events", "events": [{"type": "agent_error", "sid": chat.session_id, "detail": error.detail}]})
 

@@ -13,7 +13,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard
-from . import agentctl, chat_lifecycle, identity, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, uploads, users
+from . import agentctl, chat_lifecycle, focus_chat, identity, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, uploads, users
 from .history import UUID_RE, HistoryIndex, scrub
 
 TITLE_LEN = 60
@@ -212,7 +212,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
             "model": temp_record.get("model"),
         }]
         seen = {temp_id}
-        for it in (await asyncio.to_thread(history.items))[:MAX_LIST]:
+        for it in [i for i in await asyncio.to_thread(history.items) if not focus_chat.is_focus(i["id"])][:MAX_LIST]:
             s = live.get(it["id"])
             seen.add(it["id"])
             out.append({
@@ -234,7 +234,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
             seen.add(sid)
             out.append({"id": sid, "title": title, "cwd": s["path"], "modified": s["created"], "active": True, "awake": chat_lifecycle.awake(sid, True, records), "name": s["name"], "claude": s["claude"], "starting": s["starting"], "empty": True})
         for sid, record in records.items():
-            if sid not in seen and "/education-ai" not in (record.get("cwd") or ""):
+            if sid not in seen and not focus_chat.is_focus(sid) and "/education-ai" not in (record.get("cwd") or ""):
                 out.append({"id": sid, "title": titles.get(sid) or "New chat", "cwd": record["cwd"], "modified": record["modified"], "active": False, "awake": False, "name": None, "claude": False, "empty": True})
         had_live = False
         for item in out:
@@ -263,8 +263,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
 
         def search():
             titles = load_titles()
-            items = history.items()[:MAX_LIST]
-            seen = {it["id"] for it in items}
+            items = [i for i in history.items() if not focus_chat.is_focus(i["id"])][:MAX_LIST]
+            seen = {it["id"] for it in items} | {focus_chat.sid()}
             for sid, record in chat_lifecycle.load().items():
                 if sid not in seen and not temporary.is_temporary(sid):
                     items.append({"id": sid, "cwd": record["cwd"], "preview": "", "modified": record["modified"]})

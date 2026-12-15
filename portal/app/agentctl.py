@@ -33,7 +33,9 @@ COMPACT_SWITCH_TOKENS = 20_000
 COMPACT_SWITCH_TIMEOUT = 90.0
 CACHE_HOT_WINDOW = 58 * 60
 # Processes of other services (the Education assistant) live in the same host but are not Code Web chats.
-SERVICES = ("education", "agyusage", "discipline")
+SERVICES = ("education", "agyusage", "discipline", "focus")
+# Services whose process outlives a portal restart and is taken over again when the portal reconnects to the host.
+ADOPTED_SERVICES = ("focus",)
 
 
 def chat_has_history(sid: str | None) -> bool:
@@ -228,7 +230,9 @@ class Chat:
     def call_user(self, text):
         """Push to the chat's owner, but not for lines replayed from the log after a restart."""
         if self.seq > self.live_after:
-            notify.later(users.session_owner(self.meta.get("owner")), str(self.meta.get("title") or "Claude Code"), text, "/#code", self.name)
+            focus = self.meta.get("service") == "focus"
+            notify.later(users.session_owner(self.meta.get("owner")), "Focus" if focus else str(self.meta.get("title") or "Claude Code"), text,
+                         "/#discipline-planner" if focus else "/#code", self.name)
 
     def apply_stream(self, event):
         what = event.get("type")
@@ -623,7 +627,8 @@ class Hub:
             for info in procs:
                 if not self.connected:
                     return
-                if (info.get("meta") or {}).get("service") in SERVICES:
+                service = (info.get("meta") or {}).get("service")
+                if service in SERVICES and service not in ADOPTED_SERVICES:
                     continue
                 await self.adopt(info)
 

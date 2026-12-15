@@ -38,12 +38,13 @@ Answer with exactly one of these and nothing else:
 <memory>the complete updated file</memory> otherwise.
 
 What the file is for: the assistant reads it at the start of every chat, so it must be short and useful for future answers.
-- Who the person is, their devices and setup, lasting preferences for answers.
+- Who the person is, their devices and setup.
 - Learning: subjects and current topics, what is still hard, upcoming deadlines and exams.
 - Open threads that will continue.
 
 Rules:
 - Keep what is still true, add what is new, correct or remove what is outdated or finished.
+- Never how to answer (tone, format, language, style, tool or deployment rules): those belong to personal instructions and skills.
 - No diary or chronology of past days, no finished one-off tasks, no file paths of finished work, no code, tool output or debugging.
 - Never store passwords, tokens, keys or other secrets.
 - Short bullets under a few headings, absolute dates, the language of the existing file or else Russian, at most 3000 characters.

@@ -44,10 +44,14 @@ SKILLS_RULE = (
 
 MEMORY_RULE = (
     "Memory: the account's memory file is {path} (read at the start of every chat, shown above). You keep it up yourself, in this chat, "
-    "with the Edit or Write tool; no background job rewrites it. Save when the person says to remember something or when you learn a "
-    "lasting fact: who they are, devices and setup, preferences for answers, subjects and what is still hard, deadlines, threads that "
-    "will continue. Before saving, read the file, then merge: keep what is still true, correct or drop what is outdated or finished. "
-    "Do not store diary entries, one-off tasks, code, tool output, debugging, or secrets (passwords, tokens, keys, passport data). "
+    "with the Edit or Write tool; no background job rewrites it. The memory holds facts about the person's life and work that stay true "
+    "for weeks: who they are, devices and setup, subjects and what is still hard in them, deadlines, threads that will continue. "
+    "It never holds how to answer: tone, format, language, length, writing style, code style, rules for tools or deployment, "
+    "what to ask or not ask. Those belong to the account's personal instructions and skills (for example a style skill); "
+    "if the person states such a preference, do not write it here, say in one sentence that it belongs in personal instructions or the skill. "
+    "Also leave out what the project's own files already hold (commits, versions, decisions, state), diary entries, one-off tasks, "
+    "finished work, code, tool output, debugging, and secrets (passwords, tokens, keys, passport data). "
+    "Before saving, read the file, then merge: keep what is still true, correct or drop what is outdated or finished. "
     "Short bullets under a few headings, absolute dates, the language of the file, at most 3000 characters in total. "
     "Do not save for a passing remark, and say in one short sentence when you did save. If the person asks to forget something, remove it."
 )

@@ -829,7 +829,7 @@ namespace RemoteClaudeWin
                 pauseItem.Click += delegate { _agent.Command(_agent.Paused ? "resume" : "pause"); };
                 _trayMenu.Items.Add(pauseItem);
 
-                ToolStripMenuItem settingsItem = new ToolStripMenuItem("Computer settings…");
+                ToolStripMenuItem settingsItem = new ToolStripMenuItem("Computer settings...");
                 settingsItem.Click += delegate { _agent.Command("settings"); };
                 _trayMenu.Items.Add(settingsItem);
             }

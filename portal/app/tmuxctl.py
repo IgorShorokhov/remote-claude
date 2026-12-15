@@ -354,13 +354,16 @@ async def _create_agent(name, cwd, command, tag, model, effort, who, task_scale=
             _recent_claude.pop(name, None)
             raise
         return
+    from . import focus_chat
+    focus = bool(tag) and focus_chat.is_focus(tag)
     try:
-        argv = identity.with_agent_identity(command, who, task_scale=task_scale)
+        argv = ([command[0], *focus_chat.args(who, real), *identity.STREAM_FLAGS, *command[1:]] if focus
+                else identity.with_agent_identity(command, who, task_scale=task_scale))
     except OSError:
         raise TmuxError(503, "Could not prepare the chat instructions; slot released")
     now = time.time()
     meta = {"sid": tag or "", "owner": users.uid(), "sender": who, "login": users.login.get() or "", "started": now, "last_used": now,
-            "model": model or "", "effort": effort or "", "model_state": "launch_requested" if model else ""}
+            "model": model or "", "effort": effort or "", "model_state": "launch_requested" if model else "", **({"service": "focus"} if focus else {})}
     _recent_claude[name] = time.monotonic()
     try:
         await agentctl.hub.ensure()
@@ -373,6 +376,9 @@ async def _create_agent(name, cwd, command, tag, model, effort, who, task_scale=
 async def require_session(name: str) -> dict:
     if not NAME_ANY_RE.fullmatch(name):
         raise TmuxError(400, "bad name")
+    focus = agentctl.hub.get(name)
+    if focus is not None and focus.meta.get("service") == "focus" and users.owns_session(focus.meta.get("owner", "")):
+        return focus.item()
     items = await require_server()
     for item in items:
         if item["name"] == name:

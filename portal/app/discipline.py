@@ -17,11 +17,11 @@ import urllib.parse
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import agentctl, config, connectors, models, notify, usage, usage_stats, users
+from . import config, connectors, notify, users
 from .tasks import keep
 
 log = logging.getLogger("portal.discipline")
@@ -30,15 +30,11 @@ CATEGORIES = frozenset({"deep", "study", "sport", "routine", "break", "other"})
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 TIME_RE = re.compile(r"^(?:([01]\d|2[0-3]):([0-5]\d)|24:00)$")
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{3,8}$")
-PLAN_FENCE_RE = re.compile(r"```discipline-plan\s*(.*?)```", re.S | re.I)
-JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
 ICS_MAX_BYTES = 2 * 1024 * 1024
 ICS_TIMEOUT = 15.0
 ICS_MAX_EVENTS = 400
 CAL_REFRESH_EVERY = 1800.0
 SCHEDULER_TICK = 15.0
-PLAN_TIMEOUT = 90.0
-PLAN_HISTORY_SUFFIX = "discipline-ai"
 
 WINDOWS_TZ = {
     "Russian Standard Time": "Europe/Moscow",
@@ -66,8 +62,6 @@ WEEKDAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
 
 _locks: dict[str, threading.RLock] = {}
 _locks_guard = threading.Lock()
-_planner_sem = asyncio.Semaphore(2)
-_planner_locks: dict[str, asyncio.Lock] = {}
 _sent_tags: set[str] = set()
 _cal_sync_at: float = 0.0
 
@@ -154,13 +148,6 @@ class SyncIn(BaseModel):
     calendar_id: str | None = Field(default=None, max_length=64)
 
 
-class PlanIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
-    message: str = Field(min_length=1, max_length=8000)
-    apply: bool = True
-
-
 def _ensure_dir(path: Path) -> Path:
     missing = []
     probe = path
@@ -243,7 +230,6 @@ def default_state() -> dict:
             "label": "",
         },
         "calendar_cache": {},
-        "planner_history": [],
     }
 
 
@@ -276,14 +262,12 @@ def _normalize_state(raw: dict) -> dict:
     cal_ids = {c.get("id") for c in settings["calendars"] if c.get("id")}
     raw_cache = raw.get("calendar_cache") if isinstance(raw.get("calendar_cache"), dict) else {}
     cal_cache = {cid: evs for cid, evs in raw_cache.items() if cid in cal_ids and isinstance(evs, list)}
-    history = [m for m in (raw.get("planner_history") or []) if isinstance(m, dict)][-20:]
     return {
         "settings": settings,
         "days": days,
         "tasks": tasks,
         "timer": timer,
         "calendar_cache": cal_cache,
-        "planner_history": history,
     }
 
 
@@ -308,6 +292,25 @@ def save_state(state: dict, uid: str | None = None) -> dict:
         os.chmod(temp, 0o600)
         os.replace(temp, path)
     return clean
+
+
+def _timer_done_text(timer: dict) -> tuple[str, str]:
+    names = {"work": "Focus", "short_break": "Short break", "long_break": "Long break"}
+    fallback = names.get(timer.get("phase"), "Timer") if timer.get("mode") == "pomodoro" else "Timer"
+    return "Focus · Time is up", f"{str(timer.get('label') or fallback)} finished"
+
+
+def _announce_finished_timer(uid: str, before: dict, settings: dict) -> None:
+    """A page that polls can settle a timer before the scheduler tick sees it running; the notification must not be lost then."""
+    end = before.get("target_end_at")
+    if not before.get("running") or not isinstance(end, (int, float)) or not settings.get("enabled", True) or not settings.get("notify_push", True):
+        return
+    tag = f"disc-timer-{uid}-{int(end)}"
+    if tag in _sent_tags:
+        return
+    _sent_tags.add(tag)
+    title, body = _timer_done_text(before)
+    notify.later(uid, title, body, "/#discipline-focus", tag, even_if_watching=True)
 
 
 def _settle_timer(timer: dict, now: float | None = None) -> tuple[dict, bool]:
@@ -740,21 +743,28 @@ async def sync_calendars(uid: str, calendar_id: str | None = None) -> list[dict]
     return results
 
 
+def _calendar_events(state: dict, day: str) -> list[dict]:
+    tz_name = state["settings"]["timezone"]
+    found = []
+    for cal in state["settings"]["calendars"]:
+        if not cal.get("enabled", True):
+            continue
+        found.extend(events_for_date(state["calendar_cache"].get(cal.get("id"), []), day, tz_name, cal))
+    found.sort(key=lambda e: (not e["all_day"], e["start_min"], e["end_min"], e["title"].lower()))
+    return found
+
+
 def _view_state(uid: str, target_date: str | None = None) -> dict:
     state = load_state(uid)
     tz_name = state["settings"]["timezone"]
     chosen_date = target_date if target_date and DATE_RE.fullmatch(target_date) else _today_str(tz_name)
-    cal_events = []
-    for cal in state["settings"]["calendars"]:
-        if not cal.get("enabled", True):
-            continue
-        raw = state["calendar_cache"].get(cal.get("id"), [])
-        cal_events.extend(events_for_date(raw, chosen_date, tz_name, cal))
-    cal_events.sort(key=lambda e: (not e["all_day"], e["start_min"], e["end_min"], e["title"].lower()))
-    timer, changed = _settle_timer(state["timer"])
+    cal_events = _calendar_events(state, chosen_date)
+    before = state["timer"]
+    timer, changed = _settle_timer(before)
     if changed:
         state["timer"] = timer
         save_state(state, uid)
+        _announce_finished_timer(uid, before, state["settings"])
     return {
         "date": chosen_date,
         "settings": state["settings"],
@@ -762,198 +772,11 @@ def _view_state(uid: str, target_date: str | None = None) -> dict:
         "calendar_events": cal_events,
         "tasks": state["tasks"],
         "timer": timer,
-        "planner_history": state["planner_history"],
         "google_oauth": {
             "configured": bool(connectors.google_client()),
             "connected": "gcalendar" in connectors.connected(uid),
         },
     }
-
-
-def _planner_workdir() -> Path:
-    base = _ensure_dir(config.HOME / ".local" / "state" / "agent-portal" / PLAN_HISTORY_SUFFIX)
-    _ensure_dir(base / "sandbox")
-    return base
-
-
-def _planner_settings() -> str:
-    own = str(config.HOME / ".claude" / "CLAUDE.md")
-    return json.dumps({
-        "autoMemoryEnabled": False,
-        "effortLevel": "low",
-        "disableBypassPermissionsMode": "disable",
-        "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
-    })
-
-
-def _pick_sonnet(available: list[dict]) -> str | None:
-    ids = [m.get("value") or m.get("id") for m in available if isinstance(m, dict)]
-    ids = [m for m in ids if isinstance(m, str) and m]
-    if models.LATEST["sonnet"] in ids:
-        return models.LATEST["sonnet"]
-    for cand in ids:
-        if "sonnet" in cand.lower():
-            return cand
-    return None
-
-
-def _extract_texts(message: dict) -> list[str]:
-    inner = message.get("message")
-    if not isinstance(inner, dict) or inner.get("model") == "<synthetic>":
-        return []
-    content = inner.get("content")
-    if not isinstance(content, list):
-        return []
-    return [b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip()]
-
-
-class PlannerSession:
-    """Single-turn isolated Claude stream-json session over agentctl.hub with tools disabled."""
-
-    def __init__(self, sid: str, proc_name: str, prompt_file: Path):
-        self.sid = sid
-        self.name = proc_name
-        self.prompt_file = prompt_file
-        self.cwd = str(prompt_file.parent)
-        self.meta = {"owner": "__discipline__", "service": "discipline", "model": models.LATEST["sonnet"], "effort": "low"}
-        self.alive = True
-        self.seq = 0
-        self.futures: dict[str, asyncio.Future] = {}
-        self.errors: deque = deque(maxlen=20)
-        self.turn_done: asyncio.Event | None = None
-        self.turn_texts: list[str] = []
-        self.seen_msg_ids: set[str] = set()
-        self.turn_result_text = ""
-        self.turn_error: str | None = None
-        self.exposed = False
-
-    def _refuse_tools(self) -> None:
-        self.exposed = True
-        self.turn_error = "Planner assistant isolation check failed"
-        if self.turn_done:
-            self.turn_done.set()
-
-    def ended(self, code) -> None:
-        self.alive = False
-        for fut in self.futures.values():
-            if not fut.done():
-                fut.set_exception(HTTPException(503, "Planner process stopped"))
-        self.futures.clear()
-        if self.turn_done and not self.turn_done.is_set():
-            self.turn_error = self.turn_error or (self.errors[-1] if self.errors else "Planner exited before replying")
-            self.turn_done.set()
-
-    def apply(self, seq: int, d: str, line: str) -> None:
-        if seq <= self.seq:
-            return
-        self.seq = seq
-        if d == "err":
-            self.errors.append(line[:300])
-            return
-        try:
-            msg = json.loads(line)
-        except (ValueError, RecursionError):
-            return
-        if not isinstance(msg, dict):
-            return
-        kind = msg.get("type")
-        if kind == "control_response":
-            resp = msg.get("response") or {}
-            fut = self.futures.pop(resp.get("request_id"), None)
-            if fut and not fut.done():
-                if resp.get("subtype") == "error":
-                    fut.set_exception(HTTPException(502, str(resp.get("error") or "Planner rejected request")[:200]))
-                else:
-                    fut.set_result(resp.get("response") or {})
-        elif kind == "control_request":
-            req_id = msg.get("request_id")
-            if isinstance(req_id, str):
-                keep(asyncio.create_task(self._deny_tool(req_id)))
-        elif kind == "system" and msg.get("subtype") == "init":
-            if msg.get("tools") or msg.get("mcp_servers"):
-                self._refuse_tools()
-        elif kind == "assistant":
-            inner = msg.get("message") or {}
-            mid = msg.get("uuid") or inner.get("id")
-            if isinstance(mid, str):
-                if mid in self.seen_msg_ids:
-                    return
-                self.seen_msg_ids.add(mid)
-            blocks = inner.get("content") if isinstance(inner.get("content"), list) else []
-            if any(isinstance(b, dict) and str(b.get("type", "")).endswith("tool_use") for b in blocks):
-                self._refuse_tools()
-                return
-            self.turn_texts.extend(_extract_texts(msg))
-        elif kind == "result":
-            if msg.get("is_error") or str(msg.get("subtype") or "").startswith("error"):
-                self.turn_error = str(msg.get("result") or msg.get("error") or "Claude error")[:300]
-            elif isinstance(msg.get("result"), str) and msg["result"].strip():
-                self.turn_result_text = msg["result"].strip()
-            if self.turn_done:
-                self.turn_done.set()
-
-    async def _deny_tool(self, rid: str) -> None:
-        try:
-            await agentctl.hub.call({
-                "op": "write",
-                "name": self.name,
-                "line": json.dumps({
-                    "type": "control_response",
-                    "response": {"subtype": "success", "request_id": rid, "response": {"behavior": "deny", "message": "Tools are disabled"}},
-                }),
-            })
-        except Exception:
-            pass
-
-    async def write_msg(self, payload: dict) -> None:
-        reply = await agentctl.hub.call({"op": "write", "name": self.name, "line": json.dumps(payload, ensure_ascii=False)})
-        if not reply.get("ok"):
-            raise HTTPException(502, "Failed to write to planner process: " + str(reply.get("error")))
-
-    async def request(self, subtype: str, timeout: float = 15.0, **fields) -> dict:
-        rid = uuid.uuid4().hex
-        fut = asyncio.get_running_loop().create_future()
-        self.futures[rid] = fut
-        try:
-            await self.write_msg({"type": "control_request", "request_id": rid, "request": {"subtype": subtype, **fields}})
-            return await asyncio.wait_for(fut, timeout)
-        except asyncio.TimeoutError:
-            raise HTTPException(504, f"Planner request {subtype} timed out")
-        finally:
-            self.futures.pop(rid, None)
-
-
-def _cleanup_planner_history() -> None:
-    try:
-        leftovers = list(config.HISTORY_DIR.glob(f"*-{PLAN_HISTORY_SUFFIX}/*.jsonl"))
-    except OSError:
-        return
-    if not leftovers:
-        return
-    try:
-        usage_stats.record_general(leftovers)
-    except Exception:
-        pass
-    for leftover in leftovers:
-        try:
-            leftover.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-async def _destroy_planner(sess: PlannerSession) -> None:
-    try:
-        if agentctl.hub.connected:
-            await agentctl.hub.call({"op": "kill", "name": sess.name})
-            deadline = time.monotonic() + 5.0
-            while sess.alive and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
-            await agentctl.hub.call({"op": "forget", "name": sess.name})
-    except Exception:
-        pass
-    agentctl.hub.chats.pop(sess.name, None)
-    await asyncio.to_thread(sess.prompt_file.unlink, missing_ok=True)
-    await asyncio.to_thread(_cleanup_planner_history)
 
 
 def _hhmm_to_min(spec: str) -> int | None:
@@ -969,25 +792,9 @@ def _fmt_min(m: int) -> str:
     return f"{m // 60:02d}:{m % 60:02d}"
 
 
-def _parse_plan_blocks(text: str) -> tuple[str, list[dict] | None]:
-    match = PLAN_FENCE_RE.search(text) or JSON_FENCE_RE.search(text)
-    if not match:
-        return text.strip(), None
-    raw_json = match.group(1).strip()
-    try:
-        parsed = json.loads(raw_json)
-    except ValueError:
-        return text.strip(), None
-    if isinstance(parsed, dict):
-        items = parsed.get("blocks")
-    elif isinstance(parsed, list):
-        items = parsed
-    else:
-        return text.strip(), None
-    if not isinstance(items, list):
-        return text.strip(), None
+def _clean_blocks(items) -> list[dict]:
     blocks = []
-    for item in items[:50]:
+    for item in (items if isinstance(items, list) else [])[:50]:
         if not isinstance(item, dict):
             continue
         title = str(item.get("title") or "").strip()[:160]
@@ -1013,162 +820,102 @@ def _parse_plan_blocks(text: str) -> tuple[str, list[dict] | None]:
             "source": "planner",
         })
     blocks.sort(key=lambda b: (b["start_min"], b["end_min"]))
-    cleaned = PLAN_FENCE_RE.sub("", text)
-    if not PLAN_FENCE_RE.search(text):
-        cleaned = JSON_FENCE_RE.sub("", cleaned)
-    cleaned = cleaned.strip() or ("План дня обновлен." if blocks else "")
-    return cleaned, blocks
+    return blocks
 
 
-def _planner_prompt(view: dict) -> str:
-    now_local = datetime.now(_safe_tz(view["settings"]["timezone"]))
-    events_lines = [
-        f"- {'Весь день' if e['all_day'] else _fmt_min(e['start_min']) + '-' + _fmt_min(e['end_min'])}: {e['title']}"
-        for e in view["calendar_events"]
-    ] or ["(нет событий из календаря)"]
-    blocks_lines = [
-        f"- {'[готово] ' if b.get('done') else ''}{_fmt_min(b['start_min'])}-{_fmt_min(b['end_min'])} [{b.get('category', 'other')}]: {b['title']}"
-        for b in view["blocks"]
-    ] or ["(пока нет блоков)"]
-    tasks_lines = [
-        f"- id={t['id']} | {t['title']} | сложность {t.get('difficulty', 3)}/5 | {t.get('minutes', 45)} мин"
-        + (f" | дедлайн {t['deadline']}" if t.get("deadline") else "")
-        + (" | ГОТОВО" if t.get("done") else "")
-        for t in view["tasks"]
-    ] or ["(список задач пуст)"]
-
-    return (
-        "Ты личный планировщик дня в отделе самодисциплины. Пиши по-русски, кратко, без буквы ё, без длинных тире.\n"
-        "Правила планирования:\n"
-        "1. События календаря фиксированы, не ставь поверх них новые блоки, если пользователь сам об этом не попросил.\n"
-        "2. Сложные задачи (4-5/5) ставь в фокусные отрезки 45-90 минут (категория deep или study), после тяжелого блока оставляй перерыв 10-15 минут (break).\n"
-        "3. Легкие задачи (1-2/5) укладывай в короткие окна между делами. Учитывай дедлайны и текущее локальное время.\n"
-        "4. Если нужно изменить или собрать расписание, обязательно в конце ответа выведи блок строго в формате:\n"
-        "```discipline-plan\n"
-        "{\"blocks\":[{\"title\":\"Название\",\"start\":\"19:00\",\"end\":\"20:15\",\"category\":\"deep\",\"task_id\":null,\"notes\":\"\"}]}\n"
-        "```\n"
-        "Допустимые category: deep, study, sport, routine, break, other. Времена строго HH:MM (00:00..24:00).\n\n"
-        f"Дата плана: {view['date']}. Сейчас локально: {now_local.strftime('%Y-%m-%d %H:%M %Z')}.\n"
-        f"События календаря:\n" + "\n".join(events_lines) + "\n\n"
-        f"Текущие блоки дня:\n" + "\n".join(blocks_lines) + "\n\n"
-        f"Задачи:\n" + "\n".join(tasks_lines)
-    )
+def _clean_task(item: dict, base: dict | None = None) -> dict | None:
+    base = base or {}
+    title = str(item.get("title") if "title" in item else base.get("title") or "").strip()[:160]
+    if not title:
+        return None
+    try:
+        difficulty = int(item.get("difficulty", base.get("difficulty", 3)))
+        minutes = int(item.get("minutes", base.get("minutes", 45)))
+    except (TypeError, ValueError):
+        difficulty, minutes = int(base.get("difficulty", 3)), int(base.get("minutes", 45))
+    deadline = str(item.get("deadline", base.get("deadline", "")) or "").strip()
+    cat = str(item.get("category", base.get("category", "study")) or "study").strip().lower()
+    return {
+        "id": base.get("id") or "tsk-" + uuid.uuid4().hex[:10],
+        "title": title,
+        "difficulty": max(1, min(5, difficulty)),
+        "minutes": max(5, min(480, minutes)),
+        "deadline": deadline if DATE_RE.fullmatch(deadline) else "",
+        "category": cat if cat in CATEGORIES else "other",
+        "done": bool(item.get("done", base.get("done", False))),
+        "notes": str(item.get("notes", base.get("notes", "")) or "").strip()[:1000],
+    }
 
 
-async def _ask_claude_planner(system_prompt: str, user_message: str) -> str:
-    async with _planner_sem:
-        sid = uuid.uuid4().hex
-        claude_sid = str(uuid.uuid4())
-        proc_name = f"disc_{sid[:16]}"
-        folder = await asyncio.to_thread(_planner_workdir)
-        prompt_file = folder / f"prompt-{sid}.md"
+def _apply_task_ops(tasks: list[dict], ops: dict) -> tuple[list[dict], int]:
+    out = [dict(t) for t in tasks]
+    changed = 0
+    by_id = {t["id"]: i for i, t in enumerate(out) if t.get("id")}
+    for item in (ops.get("add") or [])[:30]:
+        if isinstance(item, dict):
+            task = _clean_task({k: v for k, v in item.items() if k != "id"})
+            if task and len(out) < 150:
+                out.append(task)
+                changed += 1
+    for item in (ops.get("update") or [])[:30]:
+        if isinstance(item, dict) and item.get("id") in by_id:
+            idx = by_id[item["id"]]
+            task = _clean_task(item, out[idx])
+            if task:
+                out[idx] = task
+                changed += 1
+    done_ids = {i for i in (ops.get("done") or []) if isinstance(i, str)}
+    for task in out:
+        if task.get("id") in done_ids and not task.get("done"):
+            task["done"] = True
+            changed += 1
+    gone = {i for i in (ops.get("remove") or []) if isinstance(i, str)}
+    kept = [t for t in out if t.get("id") not in gone]
+    changed += len(out) - len(kept)
+    return kept, changed
 
-        def write_prompt() -> None:
-            prompt_file.touch(mode=0o600)
-            prompt_file.write_text(system_prompt, encoding="utf-8")
-            os.chmod(prompt_file, 0o600)
 
-        await asyncio.to_thread(write_prompt)
+def agent_op(uid: str, tool_name: str, args: dict) -> dict:
+    """What the Focus agent's tools do (focus_mcp.py asks for them over the bridge); `uid` is the account whose data it is."""
+    args = args if isinstance(args, dict) else {}
+    state = load_state(uid)
+    settings = state["settings"]
+    tz = _safe_tz(settings["timezone"])
+    now = datetime.now(tz)
+    if tool_name == "context":
+        day = args.get("date") if isinstance(args.get("date"), str) and DATE_RE.fullmatch(args["date"]) else now.date().isoformat()
         try:
-            binary = usage.claude_bin()
-        except ValueError as exc:
-            await asyncio.to_thread(prompt_file.unlink, missing_ok=True)
-            raise HTTPException(503, str(exc))
-
-        argv = [
-            binary,
-            "--output-format", "stream-json",
-            "--verbose",
-            "--input-format", "stream-json",
-            "--include-partial-messages",
-            "--permission-prompt-tool=stdio",
-            "--model", models.LATEST["sonnet"],
-            "--restricted",
-            "--tools", "",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-            "--no-session-persistence",
-            "--setting-sources", "",
-            "--system-prompt-snapshot", "off",
-            "--system-prompt-file", str(prompt_file),
-            "--settings", _planner_settings(),
-            "--session-id", claude_sid,
-        ]
-        sess = PlannerSession(sid, proc_name, prompt_file)
-        try:
-            await agentctl.hub.ensure()
-            reply = await agentctl.hub.call({
-                "op": "spawn",
-                "name": proc_name,
-                "argv": argv,
-                "cwd": str(folder / "sandbox"),
-                "env": {"PORTAL_USER": "__discipline__", "CLAUDE_CODE_ENTRYPOINT": "claude-vscode"},
-                "meta": sess.meta,
-            })
-            if not reply.get("ok"):
-                raise HTTPException(503, "Claude could not start: " + str(reply.get("error")))
-            agentctl.hub.chats[proc_name] = sess
-            att = await agentctl.hub.call({"op": "attach", "name": proc_name, "after": 0})
-            if not att.get("ok"):
-                raise HTTPException(503, "Could not attach to planner process")
-            init = await sess.request("initialize")
-            picked = _pick_sonnet([m for m in init.get("models", []) if isinstance(m, dict)])
-            if picked and picked != sess.meta["model"]:
-                try:
-                    await sess.request("set_model", model=picked)
-                except HTTPException:
-                    pass
-            try:
-                await sess.request("apply_flag_settings", settings={"effortLevel": "low"})
-            except HTTPException:
-                pass
-            sess.turn_done = asyncio.Event()
-            await sess.write_msg({"type": "user", "message": {"role": "user", "content": user_message}})
-            try:
-                await asyncio.wait_for(sess.turn_done.wait(), PLAN_TIMEOUT)
-            except asyncio.TimeoutError:
-                raise HTTPException(504, "Planner did not answer in time")
-            if sess.exposed:
-                raise HTTPException(503, "Planner assistant isolation check failed")
-            if sess.turn_error:
-                raise HTTPException(502, sess.turn_error)
-            text = "\n\n".join(sess.turn_texts).strip() or sess.turn_result_text
-            if not text:
-                raise HTTPException(502, sess.errors[-1] if sess.errors else "Empty response from planner")
-            return text
-        finally:
-            await _destroy_planner(sess)
-
-
-async def run_planner(uid: str, target_date: str | None, message: str, apply: bool = True) -> dict:
-    lock = _planner_locks.setdefault(uid, asyncio.Lock())
-    async with lock:
-        view = _view_state(uid, target_date)
-        chosen_date = view["date"]
-        sys_prompt = _planner_prompt(view)
-        hist_tail = "\n".join(f"{'Пользователь' if m.get('role') == 'user' else 'Планировщик'}: {m.get('text', '')[:500]}"
-                              for m in view["planner_history"][-6:])
-        full_msg = f"Контекст диалога:\n{hist_tail}\n\nЗапрос: {message}" if hist_tail else message
-        raw_reply = await _ask_claude_planner(sys_prompt, full_msg)
-        reply_text, blocks = _parse_plan_blocks(raw_reply)
-        applied_count = 0
-        state = load_state(uid)
-        if apply and blocks:
-            state["days"][chosen_date] = blocks
-            applied_count = len(blocks)
-        now = time.time()
-        state["planner_history"] = [
-            *state["planner_history"],
-            {"role": "user", "text": message, "at": now},
-            {"role": "assistant", "text": reply_text, "at": now, "applied_blocks": applied_count},
-        ][-20:]
-        save_state(state, uid)
+            span = max(1, min(14, int(args.get("days") or 3)))
+        except (TypeError, ValueError):
+            span = 3
+        first = date.fromisoformat(day)
+        events = []
+        for step in range(span):
+            iso = (first + timedelta(days=step)).isoformat()
+            for e in _calendar_events(state, iso):
+                events.append({"date": iso, "title": e["title"], "all_day": e["all_day"],
+                               **({} if e["all_day"] else {"start": _fmt_min(e["start_min"]), "end": _fmt_min(e["end_min"])})})
         return {
-            "reply": reply_text,
-            "proposed_blocks": blocks or [],
-            "applied": bool(apply and blocks),
-            "state": _view_state(uid, chosen_date),
+            "now": now.strftime("%Y-%m-%d %H:%M"), "weekday": now.strftime("%A"), "timezone": settings["timezone"], "date": day,
+            "calendars_connected": len([c for c in settings["calendars"] if c.get("enabled", True)]),
+            "events": events,
+            "blocks": [{"start": _fmt_min(b["start_min"]), "end": _fmt_min(b["end_min"]), "title": b["title"], "category": b.get("category", "other"),
+                        "done": bool(b.get("done")), "task_id": b.get("task_id")} for b in sorted(state["days"].get(day, []), key=lambda b: b["start_min"])],
+            "tasks": [{k: t.get(k) for k in ("id", "title", "difficulty", "minutes", "deadline", "category", "done", "notes")} for t in state["tasks"]],
         }
+    if tool_name == "tasks":
+        state["tasks"], changed = _apply_task_ops(state["tasks"], args)
+        save_state(state, uid)
+        return {"changed": changed, "tasks": [{k: t.get(k) for k in ("id", "title", "difficulty", "minutes", "deadline", "done")} for t in state["tasks"]]}
+    if tool_name == "day":
+        day = args.get("date")
+        if not isinstance(day, str) or not DATE_RE.fullmatch(day):
+            raise ValueError("date must be YYYY-MM-DD")
+        blocks = _clean_blocks(args.get("blocks"))
+        state["days"][day] = blocks
+        save_state(state, uid)
+        return {"date": day, "blocks": len(blocks)}
+    raise ValueError("unknown focus tool")
 
 
 def check_notifications_once(now: float | None = None) -> int:
@@ -1187,11 +934,11 @@ def check_notifications_once(now: float | None = None) -> int:
         changed = False
         timer = state["timer"]
         if timer.get("running") and isinstance(timer.get("target_end_at"), (int, float)) and ts >= timer["target_end_at"]:
-            label = str(timer.get("label") or ("Focus" if timer.get("mode") == "block" else "Pomodoro"))
             tag = f"disc-timer-{uid}-{int(timer['target_end_at'])}"
             if tag not in _sent_tags:
                 _sent_tags.add(tag)
-                notify.push(uid, "Discipline · Time is up", f"{label} finished", "/#discipline-focus", tag, even_if_watching=True)
+                title, body = _timer_done_text(timer)
+                notify.push(uid, title, body, "/#discipline-focus", tag, even_if_watching=True)
                 sent += 1
             timer.update({"running": False, "remaining_sec": 0, "target_end_at": None})
             changed = True
@@ -1222,7 +969,7 @@ def check_notifications_once(now: float | None = None) -> int:
                 tag = f"disc-start:{uid}:{today_str}:{item_id}:{lead_min}"
                 if tag not in _sent_tags:
                     _sent_tags.add(tag)
-                    notify.push(uid, "Discipline", f"Starting: {title} ({_fmt_min(start_min)}-{_fmt_min(end_min)})", "/#discipline-focus", tag, even_if_watching=True)
+                    notify.push(uid, "Focus", f"Starting: {title} ({_fmt_min(start_min)}-{_fmt_min(end_min)})", "/#discipline-focus", tag, even_if_watching=True)
                     sent += 1
             if is_block:
                 trigger_end = end_min * 60
@@ -1230,7 +977,7 @@ def check_notifications_once(now: float | None = None) -> int:
                     tag = f"disc-end:{uid}:{today_str}:{item_id}"
                     if tag not in _sent_tags:
                         _sent_tags.add(tag)
-                        notify.push(uid, "Discipline", f"Finished: {title}", "/#discipline-focus", tag, even_if_watching=True)
+                        notify.push(uid, "Focus", f"Finished: {title}", "/#discipline-focus", tag, even_if_watching=True)
                         sent += 1
 
         if changed:
@@ -1281,11 +1028,12 @@ async def _scheduler_loop() -> None:
 
 @contextlib.asynccontextmanager
 async def lifespan():
-    task = asyncio.create_task(_scheduler_loop()) if scheduler_enabled() else None
+    from . import focus_chat
+    tasks = [asyncio.create_task(_scheduler_loop()), asyncio.create_task(focus_chat.reaper())] if scheduler_enabled() else []
     try:
         yield
     finally:
-        if task:
+        for task in tasks:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
@@ -1437,16 +1185,38 @@ def build_router() -> APIRouter:
         results = await sync_calendars(uid, cid)
         return {"results": results, "state": _view_state(uid)}
 
-    @router.post("/plan")
-    async def post_plan(body: PlanIn):
-        return await run_planner(users.uid(), body.date, body.message, body.apply)
+    @router.post("/agent/open")
+    async def agent_open(request: Request):
+        from . import focus_chat, tmuxctl
+        from .errors import TmuxError
+        try:
+            info = await focus_chat.open_chat(users.chat_root())
+        except (tmuxctl.TmuxError, TmuxError) as error:
+            raise HTTPException(error.status, error.detail)
+        state = load_state(users.uid())
+        hub = getattr(request.app.state, "browser", None)
+        computers = hub.status(users.device_uid() or users.primary_id(), "pc") if hub else []
+        return {**info, "calendars": len([c for c in state["settings"]["calendars"] if c.get("enabled", True)]),
+                "computers": [{"name": d.get("name") or d.get("label") or "Computer", "system": d.get("system", "")} for d in computers if isinstance(d, dict)]}
 
-    @router.delete("/plan")
-    def clear_plan():
-        uid = users.uid()
-        state = load_state(uid)
-        state["planner_history"] = []
-        save_state(state, uid)
+    @router.post("/agent/interrupt")
+    async def agent_interrupt():
+        from . import focus_chat
+        from .errors import TmuxError
+        try:
+            await focus_chat.interrupt()
+        except TmuxError as error:
+            raise HTTPException(error.status, error.detail)
+        return {"ok": True}
+
+    @router.delete("/agent")
+    async def agent_reset():
+        from . import focus_chat
+        from .errors import TmuxError
+        try:
+            await focus_chat.reset(users.chat_root())
+        except TmuxError as error:
+            raise HTTPException(error.status, error.detail)
         return {"ok": True}
 
     return router

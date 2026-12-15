@@ -156,7 +156,7 @@ try {
   $OutExe = Join-Path $Root 'RemoteClaude.exe'
   $OutElem = Join-Path $Root 'rc-elements.exe'
   $AppArgs = @(
-    '/nologo', '/optimize+', '/target:winexe', ('/out:' + $OutExe),
+    '/nologo', '/optimize+', '/platform:anycpu', '/target:winexe', ('/out:' + $OutExe),
     ('/win32manifest:' + (Join-Path $Root 'app.manifest')),
     '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Net.Http.dll', '/r:System.Web.Extensions.dll',
     ('/r:' + $WvCore), ('/r:' + $WvForms)
@@ -168,7 +168,7 @@ try {
 
   $Wpf = Join-Path $Fw 'WPF'
   $ElemArgs = @(
-    '/nologo', '/optimize+', '/target:exe', ('/out:' + $OutElem),
+    '/nologo', '/optimize+', '/platform:anycpu', '/target:exe', ('/out:' + $OutElem),
     ('/r:' + (Join-Path $Wpf 'UIAutomationClient.dll')),
     ('/r:' + (Join-Path $Wpf 'UIAutomationTypes.dll')),
     ('/r:' + (Join-Path $Wpf 'WindowsBase.dll')),
@@ -179,15 +179,16 @@ try {
   if ($LASTEXITCODE -ne 0) { throw ('rc-elements.exe build failed with code ' + $LASTEXITCODE) }
 
   $AltList = @()
-  if ($Alternates) { $AltList = $Alternates.Split(' ', [StringSplitOptions]::RemoveEmptyEntries) }
+  if ($Alternates) { $AltList = @($Alternates -split '\s+' | Where-Object { $_ }) }
   $AppCfg = @{ portal = $Portal; alternates = $AltList } | ConvertTo-Json -Compress
   [IO.File]::WriteAllText((Join-Path $Root 'app.json'), $AppCfg, (New-Object System.Text.UTF8Encoding $false))
 
   $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
   if (Test-Path $RunKey) {
     Remove-ItemProperty -Path $RunKey -Name 'ClaudePortalAgent' -ErrorAction SilentlyContinue
+  } else {
+    New-Item -Path $RunKey -Force | Out-Null
   }
-  New-Item -Path $RunKey -Force | Out-Null
   Set-ItemProperty -Path $RunKey -Name 'RemoteClaude' -Value ('"' + $OutExe + '"')
 
   $LegacyMenu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Claude Portal'

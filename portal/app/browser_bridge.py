@@ -321,6 +321,17 @@ async def handle_local(hub: Hub, reader: asyncio.StreamReader, writer: asyncio.S
                 result = await hub.call(str(request.get("tool")), request.get("args") if isinstance(request.get("args"), dict) else {},
                                         timeout, request.get("device"), uid)
                 await reply({"id": rid, "ok": True, "result": result})
+            elif op == "focus":
+                from . import discipline
+                owner = request.get("state_uid")
+                owner = owner if isinstance(owner, str) and users.ID_RE.fullmatch(owner) else uid
+                try:
+                    result = await asyncio.to_thread(discipline.agent_op, owner, str(request.get("tool")),
+                                                     request.get("args") if isinstance(request.get("args"), dict) else {})
+                except ValueError as e:
+                    await reply({"id": rid, "ok": False, "code": "bad_request", "error": str(e)})
+                else:
+                    await reply({"id": rid, "ok": True, "result": result})
             else:
                 await reply({"id": rid, "ok": False, "code": "bad_op", "error": "Unknown operation."})
         except BridgeError as e:

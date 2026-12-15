@@ -1,1 +1,0 @@
-import{t as e}from"./DesktopScreen-DwsInaeQ.js";import{D as t}from"./index-T56Vcd4e.js";var n=t();function r({tab:t,active:r}){return(0,n.jsx)(e,{id:`browser`,tab:t,active:r})}export{r as default};
