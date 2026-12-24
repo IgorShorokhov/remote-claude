@@ -1,4 +1,4 @@
-import{mt as e}from"./index-DC4lV3OG.js";var t=`// Functions that chrome.scripting.executeScript runs inside the page. Each one must be self-contained: only its own source is sent.
+import{mt as e}from"./index-CN64J1Fi.js";var t=`// Functions that chrome.scripting.executeScript runs inside the page. Each one must be self-contained: only its own source is sent.
 
 export function snapshotPage(maxChars, maxRefs) {
   const S = (window.__claudeBridge = window.__claudeBridge || { refs: new Map(), n: 0 });

@@ -1,0 +1,1 @@
+import{o as e}from"./theme-BGMGbORX.js";function t(e){return e instanceof Error?e.message:String(e)}function n(e){return e>=1048576?(e/1048576).toFixed(1)+` MB`:e>=1024?Math.round(e/1024)+` KB`:e+` B`}function r(t){return t?new Date(t*1e3).toLocaleString(e,{day:`2-digit`,month:`2-digit`,hour:`2-digit`,minute:`2-digit`}):``}export{n,t as r,r as t};
