@@ -9,7 +9,6 @@ import shutil
 import time
 
 from . import agentctl, config, statusline, tmuxctl
-from .errors import TmuxError
 from .usage_periods import WINDOWS, with_resets
 
 SESSION = 'portal@usage'
@@ -17,6 +16,7 @@ TTL = 60.0
 KEEP_DELAY = 5.0
 KEEP_EVERY = 60.0
 KEEP_FRESH = 300.0    # running chats report the limits with their replies; a reading this young needs no question of its own
+SAME_WINDOW = 120     # two reset times this close name the same window
 
 log = logging.getLogger('portal.usage')
 _lock = asyncio.Lock()
@@ -254,8 +254,15 @@ def freshest():
         return None
     if changed:
         rows = [dict(observed_at=_mem['at']) | by_label[label] for label, _, _ in WINDOWS if label in by_label]
-        return rows, min(r['observed_at'] for r in rows), 'claude_agent'
-    return (saved, min(r.get('observed_at', _mem['at']) for r in saved), _mem['source']) if saved else None
+        return rows, _oldest(rows), 'claude_agent'
+    return (saved, _oldest(saved), _mem['source']) if saved else None
+
+
+def _oldest(rows):
+    """The age a reading is shown with is that of its oldest window; one that has already reset is known to be empty and does not count."""
+    now = time.time()
+    running = [r for r in rows if not (r.get('resets_at') and r['resets_at'] <= now)]
+    return min(r.get('observed_at', _mem['at']) for r in running or rows)
 
 
 def settle(rows, now):
@@ -270,27 +277,53 @@ def settle(rows, now):
 
 
 async def _ask_chat(chat):
+    working = bool(chat.busy)
     reply = await chat.request('get_usage', timeout=ASK_TIMEOUT)
-    rows = agent_rows(reply.get('rate_limits') or {})
-    if not rows:
-        raise TmuxError(502, 'no limits in the reply')
-    return rows
+    return agent_rows(reply.get('rate_limits') or {}) or [], working
+
+
+def _merge(old, said, now):
+    """The row to keep for one window: `old` is the remembered one or None, `said` is [(row, the chat was working)].
+
+    A chat at rest answers from what it heard with its last reply, minutes or hours ago, so answers differ from chat to chat. Within one
+    window the share used only grows, therefore the highest answer wins and a lower one changes nothing. Only a working chat proves that
+    a figure holds now; lower figures (a raised limit) arrive with rate-limit events and the CLI reading."""
+    expired = bool(old and old.get('resets_at') and old['resets_at'] <= now)
+    said = [(row, working) for row, working in said if not row.get('resets_at') or row['resets_at'] > now]
+    if not said:
+        return old
+    new, working = max(said, key=lambda pair: (pair[0].get('resets_at') or 0, pair[0]['used'], pair[1]))
+    if old is None or expired:
+        return new | {'observed_at': now if working else now - KEEP_FRESH}
+    end, known = new.get('resets_at') or 0, old.get('resets_at') or 0
+    later = end > known + SAME_WINDOW
+    if not later and (known and end < known - SAME_WINDOW or new['used'] < old['used']):
+        return old
+    if working:
+        return new | {'observed_at': now}
+    return new | {'observed_at': old['observed_at']} if later or new['used'] > old['used'] else old
+
+
+def _take(answers):
+    now = time.time()
+    best = freshest()
+    kept = {r['label']: dict(observed_at=_mem['at']) | r for r in best[0]} if best else {}
+    rows, changed = [], False
+    for label, _, _ in WINDOWS:
+        old = kept.get(label)
+        row = _merge(old, [(r, working) for found, working in answers for r in found if r['label'] == label], now)
+        changed = changed or row is not old
+        if row is not None:
+            rows.append(row)
+    if changed and rows:
+        remember(rows)
 
 
 async def _refresh():
     live = [c for c in agentctl.hub.chats.values() if c.alive and c.ready and getattr(c, 'engine', 'claude') != 'agy']
-    pending = {asyncio.ensure_future(_ask_chat(c)) for c in live}
-    try:
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            for task in done:
-                if task.exception() is None:
-                    remember(task.result())
-                    return
-    finally:
-        for task in pending:
-            task.cancel()
-    if keeper_enabled():
+    answers = await asyncio.gather(*(_ask_chat(c) for c in live), return_exceptions=True)
+    _take([a for a in answers if not isinstance(a, BaseException)])
+    if _fresh() or keeper_enabled():
         return
     cli = _flight.get('cli')
     if (cli is None or cli.done()) and time.time() - _flight['cli_at'] >= CLI_EVERY:

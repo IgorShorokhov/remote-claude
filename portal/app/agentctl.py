@@ -341,7 +341,9 @@ class Chat:
             if isinstance(info, dict):
                 ends = info.get("resetsAt")
                 self.blocked_until = float(ends) if info.get("status") == "rejected" and isinstance(ends, (int, float)) else None
-            self.hub.note_rate(info)
+            # A line replayed from the log after a restart is an old figure; noting it would date it as of now.
+            if self.seq > self.live_after:
+                self.hub.note_rate(info)
 
     def turn_over(self, failed, service):
         if self.seq > self.live_after:

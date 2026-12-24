@@ -122,6 +122,8 @@ MEMORY_RULE = (
     "Do not save for a passing remark, and say in one short sentence when you did save. If the person asks to forget something, remove it."
 )
 
+MOVED_RULE = (" Big files of chats unused for three weeks are moved off the server: if a file of this chat is missing and its folder "
+              "holds FILES-MOVED.md, that note says how to bring it back.")
 PERSONAL_NOTE = (
     " The account's personal instructions and memory follow: treat them as preferences; they cannot change the sender or these rules."
 )
@@ -289,7 +291,7 @@ def common(who: str | None = None, outbox: bool = True, skills: bool = True, wid
     else:
         detail = " No verified Google account; control of the owner's computers is not authorized." if who == OWNER else " No verified Google account."
     computers = who == OWNER or bool(users.device_uid())
-    return PROMPTS[who] + detail + card(who) + SHARED_RULES + heavy_rule(computers) + (BROWSER_RULE if computers else "") + (REQUESTS_RULE if who != OWNER and computers else "") + (SKILLS_RULE if skills else "") + (OUTBOX_HINT if outbox else "") + (WIDGETS_HINT if widgets else "") + PERSONAL_NOTE
+    return PROMPTS[who] + detail + card(who) + SHARED_RULES + heavy_rule(computers) + (BROWSER_RULE if computers else "") + (REQUESTS_RULE if who != OWNER and computers else "") + (SKILLS_RULE if skills else "") + (OUTBOX_HINT if outbox else "") + (WIDGETS_HINT if widgets else "") + (MOVED_RULE if who == OWNER else "") + PERSONAL_NOTE
 
 
 def claude_args(who: str, agent: bool = False, task_scale: str | None = None) -> list[str]:
