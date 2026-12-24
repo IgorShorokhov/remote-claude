@@ -1,0 +1,1 @@
+import{r as e}from"./theme-4amku5L5.js";var t=e();function n({d:e}){return(0,t.jsx)(`svg`,{viewBox:`0 0 24 24`,"aria-hidden":`true`,focusable:`false`,children:(0,t.jsx)(`path`,{d:e})})}export{n as t};

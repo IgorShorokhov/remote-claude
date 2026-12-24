@@ -17,6 +17,7 @@ KEEP_DELAY = 5.0
 KEEP_EVERY = 60.0
 KEEP_FRESH = 300.0    # running chats report the limits with their replies; a reading this young needs no question of its own
 SAME_WINDOW = 120     # two reset times this close name the same window
+ROUNDING = 1          # the server rounds a share up and the reply headers to the nearest point: one point apart is the same figure
 
 log = logging.getLogger('portal.usage')
 _lock = asyncio.Lock()
@@ -175,7 +176,9 @@ def _agent_row(label, window):
     if not isinstance(window, dict):
         return None
     try:
-        used = max(0, min(100, round(float(window.get('utilization', window.get('used_percentage'))))))
+        said = window.get('utilization_precise')
+        said = window.get('utilization', window.get('used_percentage')) if said is None else said
+        used = max(0, min(100, round(float(said))))
         at = window.get('resets_at')
         if isinstance(at, str):
             at = datetime.fromisoformat(at).timestamp()
@@ -248,6 +251,8 @@ def freshest():
         old = by_label.get(label)
         if old is None or seen > old.get('observed_at', _mem['at']):
             row['observed_at'] = seen
+            if old and 0 < old['used'] - row['used'] <= ROUNDING and abs((row['resets_at'] or 0) - (old.get('resets_at') or 0)) <= SAME_WINDOW:
+                row.update(used=old['used'], left=old['left'])
             by_label[label] = with_resets([row], seen, [old] if old else [])[0]
             changed = True
     if not saved and len(by_label) != len(WINDOWS):
@@ -276,32 +281,51 @@ def settle(rows, now):
     return out
 
 
+def _measured(limits):
+    """When a newer CLI asked the server for these figures, or None for one that only repeats what its replies said."""
+    try:
+        return min(time.time(), datetime.fromisoformat(limits['seven_day_breakdown']['as_of']).timestamp())
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 async def _ask_chat(chat):
     working = bool(chat.busy)
     reply = await chat.request('get_usage', timeout=ASK_TIMEOUT)
-    return agent_rows(reply.get('rate_limits') or {}) or [], working
+    limits = reply.get('rate_limits') or {}
+    rows = agent_rows(limits) or []
+    measured = _measured(limits)
+    return [row | {'observed_at': measured} for row in rows] if measured else rows, working
 
 
 def _merge(old, said, now):
     """The row to keep for one window: `old` is the remembered one or None, `said` is [(row, the chat was working)].
 
-    A chat at rest answers from what it heard with its last reply, minutes or hours ago, so answers differ from chat to chat. Within one
-    window the share used only grows, therefore the highest answer wins and a lower one changes nothing. Only a working chat proves that
-    a figure holds now; lower figures (a raised limit) arrive with rate-limit events and the CLI reading."""
+    A row that carries `observed_at` was measured by the server at that moment. One without it repeats what the chat heard with its last
+    reply, so answers differ from chat to chat: within one window the share only grows, therefore the highest wins and only a working chat
+    proves that it holds now."""
     expired = bool(old and old.get('resets_at') and old['resets_at'] <= now)
     said = [(row, working) for row, working in said if not row.get('resets_at') or row['resets_at'] > now]
     if not said:
         return old
-    new, working = max(said, key=lambda pair: (pair[0].get('resets_at') or 0, pair[0]['used'], pair[1]))
+    top, _ = max(said, key=lambda pair: (pair[0].get('resets_at') or 0, pair[0]['used']))
+    end = top.get('resets_at') or 0
+    said = [(row, working) for row, working in said if end - (row.get('resets_at') or 0) <= SAME_WINDOW]
+    proof = max((row.get('observed_at') or (now if working else 0) for row, working in said if row['used'] >= top['used'] - ROUNDING), default=0)
     if old is None or expired:
-        return new | {'observed_at': now if working else now - KEEP_FRESH}
-    end, known = new.get('resets_at') or 0, old.get('resets_at') or 0
-    later = end > known + SAME_WINDOW
-    if not later and (known and end < known - SAME_WINDOW or new['used'] < old['used']):
+        return top | {'observed_at': proof or now - KEEP_FRESH}
+    known = old.get('resets_at') or 0
+    if end > known + SAME_WINDOW:
+        return top | {'observed_at': proof or old['observed_at']}
+    if known and end < known - SAME_WINDOW:
         return old
-    if working:
-        return new | {'observed_at': now}
-    return new | {'observed_at': old['observed_at']} if later or new['used'] > old['used'] else old
+    if top['used'] < old['used'] - ROUNDING:
+        newer = [row for row, _ in said if row.get('observed_at', 0) > old['observed_at']]
+        return max(newer, key=lambda row: row['observed_at']) if newer else old
+    used, at = max(old['used'], top['used']), max(old['observed_at'], proof)
+    if used == old['used'] and at == old['observed_at']:
+        return old
+    return top | {'used': used, 'left': 100 - used, 'observed_at': at}
 
 
 def _take(answers):
@@ -351,7 +375,8 @@ async def agent_get(refresh=False):
     now = time.time()
     best = freshest()
     task = None
-    if refresh or best is None or now - best[1] > FRESH:
+    if refresh or best is None or now - best[1] > FRESH and now - _flight.get('asked', 0.0) > FRESH:
+        _flight['asked'] = now
         task = start_refresh()
     if best is None and task is not None:
         try:
