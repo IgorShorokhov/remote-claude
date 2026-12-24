@@ -60,10 +60,14 @@ SHARED_RULES = (
 )
 
 BROWSER_RULE = (
-    " Browser: when a task needs a browser (to search, open, read, check or fill in a page), go first to the one built into the person's Remote Claude "
-    "app: browser_open and the other browser_* tools of the portal without `in`, on every engine. Take another browser (the person's Chrome with in=chrome, the browser of this server, "
-    "a browser agent of your own) only when the app's one is not connected, when the person asks for it, or when the page needs a sign-in, an extension or "
-    "an open tab that only the other one has; say in a few words which one and why. Plain web search and page fetch tools stay for quick facts that need no page."
+    " Web: to find or read something, take the first of these that can do the job, in this order: 1) the plain web search and page fetch tools "
+    "(WebSearch, WebFetch or your own equivalents); 2) the browser built into the person's Remote Claude app (browser_open and the other browser_* "
+    "tools of the portal without `in`); 3) the person's own Chrome (in=chrome), when it is connected; 4) the Chrome on this server, where this chat "
+    "has one, or a browser agent of your own; 5) computer use (the screen_* tools), last of all. Go one step down only when the steps above cannot do "
+    "it: the page came back empty or blocked, it needs a sign-in, an extension or an open tab, or something has to be clicked or filled in. When it "
+    "is clear from the start that a step cannot do the job, skip it at once. When the person names how to work, for example Safari, another program "
+    "or their screen, do that from the very beginning without trying the steps above: what has no browser tools is driven with computer use. When you "
+    "take a browser other than the app's one or computer use, say in a few words which and why."
 )
 
 CORES, MEMORY_GB = os.cpu_count() or 4, round(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024 ** 3)

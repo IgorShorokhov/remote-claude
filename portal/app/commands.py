@@ -13,7 +13,8 @@ from . import accounts, skills, users
 BOTH, AGY = ("claude", "agy"), ("agy",)
 BROWSER = (
     "Do this in a browser, in the one built into the person's Remote Claude app: the laptop-browser tools without `in`. Only when that browser is "
-    "not connected use another one, and say in a few words which one and why. Tell what you found with links to the pages."
+    "not connected or cannot do it, go on in this order: the person's Chrome (in=chrome), the Chrome on this server, computer use; say in a few "
+    "words which one and why. Tell what you found with links to the pages."
 )
 # name: (what the menu says, who has it, what Claude is told, whether Antigravity is told the same instead of its own command)
 TASKS = {
