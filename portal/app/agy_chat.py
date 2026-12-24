@@ -933,6 +933,7 @@ async def start(hub, name, cwd, who, tag, model, effort, meta_extra=None):
 USAGE_FRESH = 90.0
 USAGE_KEEP_DELAY = 5.0
 USAGE_KEEP_EVERY = 300.0  # an open page asks by itself after USAGE_FRESH seconds
+USAGE_STALE = 2 * USAGE_KEEP_EVERY  # rows older than this were not renewed, they say from when they are
 _usage: dict = {"at": 0.0, "rows": [], "loaded": False}
 _usage_lock = asyncio.Lock()
 _usage_flight: dict = {"task": None}
@@ -1070,6 +1071,13 @@ def usage_checked_at() -> float:
     return _usage["at"]
 
 
+def _dated(rows, now):
+    """The panel has one "updated" line and it speaks for Claude's own figures, so old rows of this source carry their own time."""
+    if not rows or now - _usage["at"] <= USAGE_STALE:
+        return rows
+    return [row | {"as_of": int(_usage["at"])} for row in rows]
+
+
 async def usage_rows(hub, refresh=False, wait=False):
     """The agy quota windows as limit rows: two groups (Gemini, Claude and GPT), each with a five-hour and a weekly window."""
     _load_saved_usage()
@@ -1077,10 +1085,10 @@ async def usage_rows(hub, refresh=False, wait=False):
     if wait:
         if not refresh and _usage["rows"] and now - _usage["at"] < USAGE_FRESH:
             return _settle_usage(_usage["rows"], now)
-        return await _fetch_usage(hub)
+        return _dated(await _fetch_usage(hub), time.time())
     if refresh or not _usage["rows"] or now - _usage["at"] >= USAGE_FRESH:
         start_usage_refresh(hub)
-    return _settle_usage(_usage["rows"], now)
+    return _dated(_settle_usage(_usage["rows"], now), now)
 
 
 def usage_keeper_enabled() -> bool:
