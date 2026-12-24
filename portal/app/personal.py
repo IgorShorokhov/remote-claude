@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, prompts, users
+from . import config, users, userstore
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ def _write(fd, name: str, body: str) -> None:
 
 
 def load(kind: str) -> dict:
-    with prompts.store(FOLDER) as fd:
+    with userstore.store(FOLDER) as fd:
         return _read(fd, kind)
 
 
@@ -78,7 +78,7 @@ def save(kind: str, body: str, expected: str, keep_previous: bool = False) -> di
         raise HTTPException(413, f"The text is larger than {MAX_BYTES // 1024} KB")
     if "\0" in body:
         raise HTTPException(422, "The text contains a NUL character")
-    with prompts.store(FOLDER) as fd:
+    with userstore.store(FOLDER) as fd:
         current = _read(fd, kind)
         if current["revision"] != expected:
             raise HTTPException(409, "The file changed elsewhere")

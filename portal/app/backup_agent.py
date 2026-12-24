@@ -218,22 +218,6 @@ def outbox_listing(sid):
     files.sort(key=lambda f: (f['mtime'], f['name']))
     return files[:outbox.MAX_FILES]
 
-OUTPUT_BYTES = 200_000
-OUTPUT_SHOWN = 20_000
-
-
-def run_pc_command(command: str, timeout: int = 60) -> tuple[str, str, int]:
-    # The output is cut where it runs: a command that prints without end must not fill the portal's memory for a minute.
-    capped = 'bash -c ' + shlex.quote('set -o pipefail; { ' + command + '\n} 2>&1 | head -c %d' % OUTPUT_BYTES)
-    cmd = shell_argv(capped)
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=timeout, env=shell_env(),
-                              cwd=str(config.HOME) if shell_host() == 'local' else None)
-        return proc.stdout, proc.stderr, proc.returncode
-    except subprocess.TimeoutExpired:
-        return '', 'Command timed out after 60 seconds', 124
-    except Exception as exc:
-        return '', str(exc), 1
 
 
 DEFAULT_PROVIDER_URL = 'https://plusvibeapi.ru/v1'
@@ -291,7 +275,6 @@ def rows_of(db, sid):
     return out
 
 
-SHOWN_KINDS = provider_store.CLASSIC_SHOWN_KINDS
 
 
 page_items = provider_store.classic_page_items

@@ -15,7 +15,7 @@ from pathlib import Path
 import httpx
 from fastapi import HTTPException
 
-from . import models
+from . import models, providers
 from .backup_agent import state_dir, write_private
 
 log = logging.getLogger(__name__)
@@ -30,7 +30,8 @@ FALLBACK_MODEL = 'sonnet'
 AUTO_MODELS = ('auto', 'sonnet', 'opus')
 FALLBACK_EFFORT = 'low'
 FALLBACK_STRATEGY = 'direct'
-TOPIC_SHIFT_CONFIDENCE = 0.6
+LONG_WORK = re.compile(r'\s*/persistent(?=\s|$)')
+LONG_EFFORT = 'high'
 KEY_RE = re.compile(r'[\x21-\x7e]{8,4096}')
 
 EFFORT_OPTIONS = {
@@ -44,14 +45,35 @@ MODEL_OPTIONS = {
     'sonnet': 'Ordinary coding, small/medium edits, scripts, UI tweaks, explanations, Q&A, and routine tasks.',
     'opus': 'Complex architecture, hard debugging, multi-part refactoring, formal math proofs, or security audits.',
 }
+MODEL_CRITERIA = {
+    'claude-opus-5-6': 'Complex architecture, hard debugging, multi-part refactoring, formal math proofs, or security audits.',
+    'claude-sonnet-5-6': 'Ordinary coding, small/medium edits, scripts, UI tweaks, explanations, Q&A, and routine tasks.',
+    'claude-opus-5-5': 'The previous Opus: complex architecture, hard debugging, and multi-part refactoring.',
+    'claude-opus-5': 'Complex reasoning, architecture design, deep debugging, or formal verification.',
+    'claude-opus-4-8': 'Hard debugging, architectural reasoning, and multi-file refactoring.',
+    'claude-opus-4-7': 'Deep analysis, architecture planning, and multi-step debugging.',
+    'claude-opus-4-6': 'Complex engineering tasks and careful multi-part reasoning.',
+    'claude-sonnet-5-5': 'The previous Sonnet: everyday coding, edits, scripts, and explanations.',
+    'claude-sonnet-5': 'Everyday coding, feature edits, explanations, and general development.',
+    'claude-sonnet-4-6': 'Standard coding tasks, edits, scripts, and Q&A.',
+    'claude-haiku-5-5': 'Fast, lightweight, simple questions, quick lookups, and trivial edits.',
+    'claude-fable-5-2': 'Long-context deep research, complex synthesis, or demanding frontier reasoning.',
+    'claude-fable-5-1': 'Heavy reasoning and deep synthesis tasks.',
+    'claude-fable-5': 'Frontier reasoning and broad multi-step analysis.',
+    'opusplan': 'Uses Opus for complex planning and Sonnet for implementation.',
+    'gemini-4-neon': 'Top Google Gemini model: hard coding, deep reasoning, architecture, and long multi-step work.',
+    'gemini-4-carbon': 'Google Gemini model for long software engineering tasks that need maximum reasoning depth.',
+    'gemini-helium': 'Fast, economical Google Gemini model for everyday coding, quick answers, edits, scripts, and parallel subtasks.',
+    'gemini-4-hydrogen': 'Fast Google Gemini model for everyday coding and routine execution; the version before Helium.',
+    'gemini-pro-orchestrator-neon': 'Google orchestrator agent suited for fast multi-step tool coordination.',
+    'gemini-pro-orchestrator': 'Google orchestrator agent for balanced multi-step tool workflows.',
+    'agy:claude-opus-5-5': 'Opus 5.5 via Google for complex architecture, hard debugging, and deep reasoning.',
+    'agy:claude-sonnet-5-5': 'Sonnet 5.5 via Google for everyday coding, edits, and routine development.',
+}
 STRATEGY_OPTIONS = {
     'direct': 'Focused or sequential request (1-3 files, quick answer, single edit/command) best done directly without subagents.',
     'subagents': 'Requires broad search across 10+ files/logs, parallel independent subtasks, or a second critical review.',
     'workflow': 'Repetitive batch processing across 5+ items/modules or a multi-stage pipeline with cross-checking.',
-}
-SHIFT_OPTIONS = {
-    'same_task': 'Continuation, follow-up, refinement, or debugging of the same active task.',
-    'new_topic': 'A completely unrelated new topic or task where old context is no longer needed.',
 }
 QUESTIONS = {
     'effort': {'type': 'choice', 'criteria': EFFORT_OPTIONS,
@@ -69,14 +91,6 @@ QUESTIONS_WITH_MODEL = {
     'model': {'type': 'choice', 'criteria': MODEL_OPTIONS,
               'instructions': 'Should this request use Sonnet (everyday/fast) or Opus (hard architecture/reasoning)?'},
 }
-GUEST_QUESTIONS_WITH_MODEL = {
-    **GUEST_QUESTIONS,
-    'model': QUESTIONS_WITH_MODEL['model'],
-}
-TOPIC_SHIFT_QUESTIONS = {
-    'shift': {'type': 'choice', 'criteria': SHIFT_OPTIONS,
-              'instructions': 'Is the new message a continuation of the previous task or an unrelated new topic?'},
-}
 INTRO = 'A person is starting a new chat with a coding assistant that works on their computer and server. This is their first message:\n\n'
 
 
@@ -92,6 +106,8 @@ def key_path() -> Path:
 
 
 def read_key() -> str | None:
+    if not providers.enabled('agy'):
+        return None
     try:
         fd = os.open(key_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd) as stream:
@@ -218,23 +234,113 @@ def _full(alias: str) -> str:
     return models.LATEST[FALLBACK_MODEL]
 
 
-def pick(text: str, allowed: bool = True, is_guest: bool | None = None) -> dict:
-    """{'model': full model id, 'effort': low..max, 'source': 'decision' or 'default', 'strategy': direct/subagents/workflow}. Never raises."""
-    guest = models.is_guest() if is_guest is None else bool(is_guest)
-    configured = auto_model()
-    alias = FALLBACK_MODEL if configured == AUTO else configured
-    effort, strategy, source = FALLBACK_EFFORT, FALLBACK_STRATEGY, 'default'
-    text = (text or '').strip()[:TEXT_LIMIT]
-    key = read_key() if allowed and text else None
-    if key:
-        questions = (GUEST_QUESTIONS_WITH_MODEL if configured == AUTO else GUEST_QUESTIONS) if guest else (QUESTIONS_WITH_MODEL if configured == AUTO else QUESTIONS)
+def _model_criterion(mid: str) -> str:
+    return MODEL_CRITERIA.get(mid, f'{models.label(mid)} coding assistant model.')
+
+
+def _pick_guest(text: str, key: str | None) -> dict:
+    from . import policy
+    allowed_effs = policy.allowed_efforts(is_guest=True)
+    effort_opts = {k: EFFORT_OPTIONS[k] for k in allowed_effs if k in EFFORT_OPTIONS} or {FALLBACK_EFFORT: EFFORT_OPTIONS[FALLBACK_EFFORT]}
+    effort = FALLBACK_EFFORT if FALLBACK_EFFORT in effort_opts else next(iter(effort_opts))
+    allowed_helpers = policy.allowed_helper_modes(is_guest=True)
+    strat_keys = ['direct'] + [m for m in ('subagents', 'workflow') if m in allowed_helpers]
+    strategy_opts = {k: STRATEGY_OPTIONS[k] for k in strat_keys}
+    strategy = FALLBACK_STRATEGY
+    catalog_ids = [m['id'] for m in models.catalog()['models'] if m.get('id') not in (None, 'default', 'auto')]
+    catalog_set = set(catalog_ids)
+    custom = policy.auto_models_for(is_guest=True)
+    legacy_model_mode = False
+    model_criteria = None
+    model_instructions = 'Which model best fits this request?'
+    if custom is None:
+        configured = auto_model()
+        legacy_aliases = ('sonnet', 'opus') if configured == AUTO else (configured,)
+        kept_aliases = [a for a in legacy_aliases if models.LATEST.get(a) in catalog_set and policy.model_allowed(models.LATEST[a], is_guest=True)]
+        if kept_aliases == ['sonnet', 'opus']:
+            legacy_model_mode = True
+            model_criteria = MODEL_OPTIONS
+            model_instructions = QUESTIONS_WITH_MODEL['model']['instructions']
+            chosen_model_id = _full(FALLBACK_MODEL)
+        elif len(kept_aliases) == 1:
+            chosen_model_id = _full(kept_aliases[0])
+        else:
+            avail = [m for m in catalog_ids if policy.model_allowed(m, is_guest=True)]
+            chosen_model_id = models.DEFAULT if models.DEFAULT in avail else (avail[0] if avail else models.DEFAULT)
+    else:
+        pool = [m for m in custom if m != AUTO and m in catalog_set and policy.model_allowed(m, is_guest=True)]
+        if not pool:
+            avail = [m for m in catalog_ids if policy.model_allowed(m, is_guest=True)]
+            pool = [models.DEFAULT if models.DEFAULT in avail else (avail[0] if avail else models.DEFAULT)]
+        chosen_model_id = models.DEFAULT if models.DEFAULT in pool else pool[0]
+        if len(pool) >= 2:
+            model_criteria = {mid: _model_criterion(mid) for mid in pool}
+    source = 'default'
+    questions = {}
+    if len(effort_opts) > 1:
+        questions['effort'] = {'type': 'choice', 'criteria': effort_opts, 'instructions': QUESTIONS['effort']['instructions']}
+    if len(strategy_opts) > 1:
+        questions['strategy'] = {'type': 'choice', 'criteria': strategy_opts, 'instructions': QUESTIONS['strategy']['instructions']}
+    if model_criteria is not None:
+        questions['model'] = {'type': 'choice', 'criteria': model_criteria, 'instructions': model_instructions}
+    if key and questions:
         try:
             answers = call(key, INTRO + text, questions)
         except DecisionError as error:
             log.warning('Auto model choice fell back to the default: %s', error.kind)
         else:
-            effort_opts = GUEST_EFFORT_OPTIONS if guest else EFFORT_OPTIONS
-            chosen_effort = _answer(answers, 'effort', effort_opts)
+            if 'effort' in questions:
+                chosen_effort = _answer(answers, 'effort', effort_opts)
+                if chosen_effort:
+                    effort, source = chosen_effort, 'decision'
+            if 'strategy' in questions:
+                chosen_strategy = _answer(answers, 'strategy', strategy_opts)
+                if chosen_strategy:
+                    strategy = chosen_strategy
+            if 'model' in questions:
+                chosen_model = _answer(answers, 'model', model_criteria)
+                if chosen_model:
+                    chosen_model_id = _full(chosen_model) if legacy_model_mode else chosen_model
+                    source = 'decision'
+    chosen_model_id = models.clamp_model_for_user(chosen_model_id) if not models.provider_on(chosen_model_id) else chosen_model_id
+    return {'model': chosen_model_id, 'effort': effort, 'source': source, 'strategy': strategy}
+
+
+def pick(text: str, allowed: bool = True, is_guest: bool | None = None) -> dict:
+    guest = models.is_guest() if is_guest is None else bool(is_guest)
+    chosen = _pick(text, allowed, guest)
+    return _for_long_work(chosen, guest) if LONG_WORK.match(text or '') else chosen
+
+
+def _for_long_work(chosen: dict, guest: bool) -> dict:
+    """Persistent mode is asked for when the result matters: it never runs on a low effort, and Auto takes the stronger model for it."""
+    from . import policy
+    order = policy.EFFORT_ORDER
+    wanted = max(chosen['effort'], LONG_EFFORT, key=order.index)
+    effort = wanted if not guest else min(wanted, policy.allowed_efforts(is_guest=True)[-1], key=order.index)
+    model = chosen['model']
+    if not guest and (auto_model() == AUTO or not model_path().is_file()):  # the owner has not fixed one model for Auto
+        strong = _full('opus')
+        model = strong if models.provider_on(strong) else model
+    return {**chosen, 'model': model, 'effort': effort}
+
+
+def _pick(text: str, allowed: bool, guest: bool) -> dict:
+    text = (text or '').strip()[:TEXT_LIMIT]
+    key = read_key() if allowed and text else None
+    if guest:
+        return _pick_guest(text, key)
+    configured = auto_model()
+    alias = FALLBACK_MODEL if configured == AUTO else configured
+    effort, strategy, source = FALLBACK_EFFORT, FALLBACK_STRATEGY, 'default'
+    if key:
+        questions = QUESTIONS_WITH_MODEL if configured == AUTO else QUESTIONS
+        try:
+            answers = call(key, INTRO + text, questions)
+        except DecisionError as error:
+            log.warning('Auto model choice fell back to the default: %s', error.kind)
+        else:
+            chosen_effort = _answer(answers, 'effort', EFFORT_OPTIONS)
             if chosen_effort:
                 effort, source = chosen_effort, 'decision'
             chosen_strategy = _answer(answers, 'strategy', STRATEGY_OPTIONS)
@@ -245,23 +351,7 @@ def pick(text: str, allowed: bool = True, is_guest: bool | None = None) -> dict:
                 if chosen_model:
                     alias = chosen_model
                     source = 'decision'
-    return {'model': _full(alias), 'effort': effort, 'source': source, 'strategy': strategy}
-
-
-def detect_topic_shift(prev_text: str, new_text: str) -> bool:
-    """True only when gemini-decision-1 confidently sees an unrelated new topic; never raises."""
-    key = read_key()
-    prev_clean = (prev_text or '').strip()[:1500]
-    new_clean = (new_text or '').strip()[:1500]
-    if not key or not prev_clean or not new_clean:
-        return False
-    prompt = f'Previous user task:\n{prev_clean}\n\nNew user message:\n{new_clean}'
-    try:
-        answers = call(key, prompt, TOPIC_SHIFT_QUESTIONS)
-    except DecisionError:
-        return False
-    item = answers.get('shift')
-    if not isinstance(item, dict) or item.get('choice') != 'new_topic':
-        return False
-    conf = item.get('confidence')
-    return not isinstance(conf, bool) and isinstance(conf, (int, float)) and conf >= TOPIC_SHIFT_CONFIDENCE
+    model = _full(alias)
+    if not models.provider_on(model):
+        model = models.clamp_model_for_user(model)
+    return {'model': model, 'effort': effort, 'source': source, 'strategy': strategy}

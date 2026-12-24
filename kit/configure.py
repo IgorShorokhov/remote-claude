@@ -21,7 +21,6 @@ YES, NO = "yes", "no"
 # key, portal section (None: not a portal section), title, what it gives, cost
 FEATURES = (
     ("FEATURE_CONSOLE", "console", "Console", "терминал сервера в браузере (только владелец)", "ничего"),
-    ("FEATURE_PROMPTS", "prompts", "Prompts", "сохранённые промпты", "ничего"),
     ("FEATURE_SKILLS", "skills", "Skills", "общие скиллы Claude, редактор", "ничего"),
     ("FEATURE_INSTRUCTIONS", "instructions", "System instructions", "свои инструкции для Claude у каждого аккаунта", "ничего"),
     ("FEATURE_MEMORY", "memory", "Memory", "память о пользователе; ночью обновляется моделью Haiku", "немного лимита подписки"),
@@ -31,8 +30,8 @@ FEATURES = (
     ("FEATURE_VOICE", "voice", "Voice input", "голосовой ввод, распознавание на сервере (Whisper small)", "+1 ГБ RAM, 0,5 ГБ диска"),
 )
 PRESETS = {
-    "minimal": {"FEATURE_PROMPTS", "FEATURE_SKILLS", "FEATURE_INSTRUCTIONS"},
-    "standard": {"FEATURE_CONSOLE", "FEATURE_PROMPTS", "FEATURE_SKILLS", "FEATURE_INSTRUCTIONS", "FEATURE_MEMORY", "FEATURE_ACCESS"},
+    "minimal": {"FEATURE_SKILLS", "FEATURE_INSTRUCTIONS"},
+    "standard": {"FEATURE_CONSOLE", "FEATURE_SKILLS", "FEATURE_INSTRUCTIONS", "FEATURE_MEMORY", "FEATURE_ACCESS"},
     "full": {k for k, *_ in FEATURES},
 }
 DEFAULTS = {"OWNER_EMAIL": "", "MEMBERS": "", "SITE_MODE": "domain", "DOMAIN": "", "PROXY": "none", "BACKUPS": YES, "TITLE": "Remote Claude"}
@@ -70,7 +69,7 @@ def read(path=None):
 def check(values):
     out = dict(DEFAULTS)
     known = set(DEFAULTS) | {k for k, *_ in FEATURES}
-    unknown = sorted(set(values) - known)
+    unknown = sorted(set(values) - known - {"FEATURE_PROMPTS"})  # an older kit.conf still names the removed section
     if unknown:
         raise Mistake("неизвестные ключи в kit.conf: " + ", ".join(unknown))
     out.update(values)
@@ -192,7 +191,7 @@ def interview():
         ("none", "нет, сервер в другой стране: ходить напрямую"),
         ("warp", "да: ходить к Anthropic через Cloudflare WARP")], old.get("PROXY", "none"))
     preset = choose("\nКакие разделы нужны?", [
-        ("minimal", "минимум: Code Web, Prompts, Skills, System instructions"),
+        ("minimal", "минимум: Code Web, Skills, System instructions"),
         ("standard", "обычный: минимум + Console, Memory, Access"),
         ("full", "всё: обычный + Computers, API Agent, голосовой ввод"),
         ("custom", "выбрать каждый раздел")], "standard")

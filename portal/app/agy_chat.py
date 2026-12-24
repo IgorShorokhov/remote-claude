@@ -16,7 +16,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import agentctl, chat_lifecycle, config, identity, models, personal, skills, users
+from . import agentctl, agy_words, browser_mcp, chat_lifecycle, commands, config, connectors, ext, helpers, helpers_hook, identity, models, pc_mcp, persistent, personal, providers, skills, users
 from .errors import TmuxError
 from .tasks import keep
 
@@ -30,9 +30,45 @@ RESULT_CHARS = 20_000
 INTERRUPTED = "[Request interrupted by user]"
 
 ORCHESTRATION = (
-    "Work directly by default: quick questions and focused edits are done yourself. For a large task use your own planning, browser and "
+    "Work directly by default: quick questions and focused edits are done yourself. For a large task use your own planning and "
     "subagent commands rather than one long pass, and say in one plain sentence what you start and its scope. "
     "Report in plain words what each helper did."
+)
+PLAN = identity.PLAN_RULE.replace("TaskCreate and TaskUpdate", "update_steps").replace(", with activeForm for the running step", "")
+TOOL_NAMES = (
+    "The rules, instructions and skills of this server are written for Claude Code and apply to you in full. Read its tool names as yours: "
+    "Bash is run_command, Read is read_file, Write is write_file, Edit is edit_file, Grep and Glob are run_command with grep or find, "
+    "WebSearch is search_web, Agent and Task are invoke_subagent, AskUserQuestion is a ui-form block in the reply, the Skill tool is read_file "
+    "on the skill's SKILL.md. Relative paths in a skill start from its own folder. A tool named mcp__SERVER__TOOL is your mcp_SERVER_TOOL, "
+    "or call_mcp_tool with that server and tool when it is not in your own list."
+)
+# Claude reads these from the servers themselves; agy only keeps them in files that its model has to think of opening (decision 347).
+COMPUTER = (
+    "The person's computer. Your tools mcp_laptop-pc_* work on it directly, and you control it as freely as this server: commands and files with pc_run, pc_read, pc_write, "
+    "the pointer, keyboard and screen with screen_*. They are loaded and ready: call them at once, without opening their description files, without pc_status first, "
+    "and never answer that you cannot do it. When the person asks to move the pointer, click, switch desktops, open or arrange an app, change a setting or look at their "
+    "screen, start with the action itself or with screen_screenshot.\n"
+    "Every screenshot is written to one file, {picture}, always the newest one. To see the screen make two calls in ONE response, in this order: the action with "
+    "screenshot=true (or screen_screenshot), then read_file of {picture}. Never wait for the first answer before asking for the file: that doubles the time of each step. "
+    "Several actions whose places you already know also go together in one response, with the picture after the last. "
+    "Check the last picture before you say it is done; when a click missed, correct it. "
+    "One step usually has a quicker way than clicking: on a Mac ctrl+left and ctrl+right switch desktops, ctrl+up shows all windows, cmd+space finds an app, "
+    "`open -a NAME` and `osascript` in pc_run open and steer apps; on Windows win+ctrl+left/right, win+tab, win+s and PowerShell. "
+    "screen_elements lists what can be clicked with exact places, which is surer than guessing from the picture.\n" + pc_mcp.INSTRUCTIONS
+    + "\nThe person's browser, mcp_laptop-browser_*, is loaded in the same way.\n" + browser_mcp.INSTRUCTIONS
+)
+SERVER_SCREEN = "The desktop of this server (display :1, the VPS screen section) has the same screen_* tools under mcp_server-screen_*. The person's own computer is laptop-pc."
+# Loaded with the session instead of on demand. The rest (the day plan, connected services) stays lazy: agy has one budget for tools and skills.
+READY_SERVERS = ("laptop-pc", "laptop-browser", "server-screen", "owner-requests")
+SKILLS_NATIVE = (
+    "Skills: your skill list holds the shared skills of this server (folder {folder}), the same ones Claude uses. Before your first reply, open "
+    "the SKILL.md of every skill whose description fits the request; a skill marked for every reply is always loaded. Follow the opened "
+    "skills; do not mention this."
+)
+GRAPH = (
+    "Code graph: the portal's source is {root}; read its AGENTS.md before changing it. Before searching that code ask Graphify, run from {root}: "
+    "`graphify def NAME`, `graphify callers NAME`, `graphify callees NAME`, `graphify outline FILE`, `graphify query \"question\"`. Use grep for "
+    "plain text, settings and documents, which the graph does not hold. Never run its LLM modes (`label`, `extract` without `--code-only`)."
 )
 
 
@@ -40,8 +76,9 @@ def command():
     return [AGY_BIN, "acp"]
 
 
-def environment():
-    return {"HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "NO_PROXY": "localhost,127.0.0.1,::1", "AG_LS_PROXY": LOCAL_PROXY}
+def environment(who=identity.OWNER):
+    own = {} if who == identity.OWNER else identity.own_accounts()
+    return {**own, "HTTPS_PROXY": PROXY, "HTTP_PROXY": PROXY, "NO_PROXY": "localhost,127.0.0.1,::1", "AG_LS_PROXY": LOCAL_PROXY, **identity.FEW_WORKERS}
 
 
 _GUEST_PRIV_RE = re.compile(r"\b(sudo|su|doas|pkexec|visudo|passwd|chpasswd)\b", re.I)
@@ -52,6 +89,7 @@ _GUEST_SHELL_DENY = (
     "/opt/agent-portal", "/usr/local/sbin/agent-", "agent-system",
     "/work/chats", "/work/backups", "/work/keys",
 )
+_CONVERSATION = re.compile(r"[0-9a-fA-F-]{36}")
 _PATH_KEYS = ("Path", "AbsolutePath", "file_path", "path", "DirectoryPath", "SearchPath", "TargetFile")
 _READ_TOOLS = frozenset({"read_file", "view_file", "list_dir", "grep_search", "find_by_name"})
 
@@ -63,14 +101,38 @@ def _is_inside(path: Path, root: Path) -> bool:
         return False
 
 
-def _guest_policy(tool: dict, raw: dict, locations: list, owner_uid: str, cwd: str) -> str:
+def _paths(raw, locations, base):
+    found = [loc["path"] for loc in locations if isinstance(loc, dict) and isinstance(loc.get("path"), str)] if isinstance(locations, list) else []
+    found += [raw[key] for key in _PATH_KEYS if isinstance(raw.get(key), str)]
+    return [Path(os.path.realpath(Path(base) / item)) for item in found]
+
+
+def _secret(path: Path) -> bool:
+    """The files the managed settings of Claude Code close to its Read tool (infra/42-claude-code.sh); agy does not read those settings."""
+    home = Path(os.path.realpath(config.HOME))
+    return (path.name == ".env" or path.name.startswith(".env.") or path.name.startswith("Login Data") or path == home / ".claude/.credentials.json"
+            or _is_inside(path, home / ".ssh") or _is_inside(path, Path(os.path.realpath("/etc/agent-system"))))
+
+
+def _guest_policy(tool: dict, raw: dict, locations: list, owner_uid: str, cwd: str, conversation: str = "", picture: str = "") -> str:
     if not owner_uid or not users.ID_RE.fullmatch(owner_uid):
         return "deny"
+    if not isinstance(raw, dict):
+        raw = {}
     tool_name = str(tool.get("name") or "")
     kind = str(tool.get("kind") or "")
     users_base = users.users_dir()
     guest_home = Path(os.path.realpath(users_base / owner_uid))
     portal_root = Path(os.path.realpath(config.PORTAL_ROOTS[0]))
+
+    spoken, _ = agy_words.spoken(tool_name, raw, tuple(connectors.servers(owner_uid)))
+    if spoken.startswith("mcp__"):
+        server, _, mtool = spoken[5:].partition("__")
+        if server.startswith("claude_ai_") or server == "claude-in-chrome":
+            return "deny"
+        if server == "laptop-browser":
+            return "ask" if mtool == "browser_eval" else "allow"
+        return "allow" if server in ("laptop-pc", "planner", "owner-requests") or f"mcp__{server}" in connectors.trusted(owner_uid) else "ask"
 
     if kind == "execute" or tool_name in ("run_command", "bash", "shell") or "CommandLine" in raw or "command" in raw:
         cmd = str(raw.get("CommandLine") or raw.get("command") or "")
@@ -85,37 +147,7 @@ def _guest_policy(tool: dict, raw: dict, locations: list, owner_uid: str, cwd: s
                 return "deny"
         return "ask"
 
-    if tool_name == "call_mcp_tool" or tool_name.startswith(("mcp__", "laptop-browser", "laptop-pc")):
-        server = str(raw.get("ServerName") or "")
-        mtool = str(raw.get("ToolName") or "")
-        if tool_name.startswith("mcp__") and not server and not mtool:
-            parts = tool_name.split("__", 2)
-            server = parts[1] if len(parts) > 1 else ""
-            mtool = parts[2] if len(parts) > 2 else ""
-        if "claude_ai_" in server or "claude-in-chrome" in server or "claude_ai_" in tool_name or "claude-in-chrome" in tool_name:
-            return "deny"
-        if server == "laptop-pc" or tool_name.startswith("laptop-pc"):
-            return "allow"
-        if server == "laptop-browser" or tool_name.startswith("laptop-browser"):
-            return "ask" if (mtool == "browser_eval" or "browser_eval" in tool_name) else "allow"
-        return "ask"
-
-    raw_paths = []
-    if isinstance(locations, list):
-        for loc in locations:
-            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                raw_paths.append(loc["path"])
-    for key in _PATH_KEYS:
-        if isinstance(raw.get(key), str):
-            raw_paths.append(raw[key])
-
-    base_cwd = Path(cwd) if cwd else guest_home
-    paths = []
-    for item in raw_paths:
-        p = Path(item)
-        if not p.is_absolute():
-            p = base_cwd / p
-        paths.append(Path(os.path.realpath(p)))
+    paths = _paths(raw, locations, cwd or guest_home)
 
     home = Path(os.path.realpath(config.HOME))
     guest_memory = Path(os.path.realpath(guest_home / personal.FOLDER / "memory.md"))
@@ -141,15 +173,22 @@ def _guest_policy(tool: dict, raw: dict, locations: list, owner_uid: str, cwd: s
         Path(os.path.realpath(home / ".claude" / ".credentials.json")),
         Path(os.path.realpath(home / ".claude.json")),
     }
+    is_read = (kind == "read") or tool_name in _READ_TOOLS
+    # agy keeps the descriptions of tools and the long answers and pictures of a conversation in its own folder and reads them back from there.
+    kept = home / ".gemini" / "antigravity-cli"
+    shelves = [Path(os.path.realpath(kept / "mcp"))] + ([Path(os.path.realpath(kept / "brain" / conversation))] if _CONVERSATION.fullmatch(conversation or "") else [])
+    if picture:
+        shelves.append(Path(os.path.realpath(picture)))
+    if is_read and paths and all(any(_is_inside(p, shelf) for shelf in shelves) for p in paths):
+        return "allow"
     for p in paths:
-        if p.name == ".env" or p.name.startswith(".env.") or "Login Data" in str(p):
+        if _secret(p) or "Login Data" in str(p):
             return "deny"
         if p in deny_exact or any(_is_inside(p, r) for r in deny_roots):
             return "deny"
         if _is_inside(p, users_base) and not _is_inside(p, guest_home):
             return "deny"
 
-    is_read = (kind == "read") or tool_name in _READ_TOOLS
     tmp_real = Path(os.path.realpath("/tmp"))
     if not is_read and any(
         (_is_inside(p, portal_root) and not _is_inside(p, guest_home))
@@ -164,26 +203,84 @@ def _guest_policy(tool: dict, raw: dict, locations: list, owner_uid: str, cwd: s
     return "ask"
 
 
-def mcp_servers(who=None):
+def private_folder(folder):
+    # The portal runs with umask 0117, which would strip the execute bit and make the folder unusable: set the mode outright.
+    missing, probe = [], folder
+    while not probe.exists():
+        missing.append(probe)
+        probe = probe.parent
+    for part in reversed(missing):
+        part.mkdir(exist_ok=True)
+        os.chmod(part, 0o700)
+
+
+def picture_file(sid):
+    """Where the screenshots of this chat go (browser_mcp.PICTURE_FILE); agy may read its own folder without questions."""
+    folder = config.HOME / ".gemini/antigravity-cli/portal-screens"
+    with contextlib.suppress(OSError):  # agy's folder is closed to the portal's service: there browser_mcp makes it
+        private_folder(folder)
+    return str(folder / f"{sid}.jpg")
+
+
+def mcp_servers(who=None, picture=""):
     who = who or identity.sender()
     uid = users.device_uid()
     if who != identity.OWNER and not uid:
         return []
     try:
-        raw = json.loads(identity.mcp_config(uid))["mcpServers"]
+        raw = json.loads(identity.mcp_config(uid, who == identity.OWNER))["mcpServers"]
     except (ValueError, KeyError, TypeError):
         return []
     return [{"name": name, "command": spec["command"], "args": spec.get("args", []),
-             "env": [{"name": k, "value": v} for k, v in (spec.get("env") or {}).items()]} for name, spec in raw.items() if "command" in spec]
+             "env": [{"name": k, "value": v} for k, v in {**(spec.get("env") or {}), **({"PORTAL_PICTURE_FILE": picture} if picture else {})}.items()]}
+            for name, spec in raw.items() if "command" in spec]
 
 
-def system_prompt(who, task_scale=None):
-    """The same context a Claude chat gets (common rules, personal instructions, memory), worded for agy's own tools."""
-    sections = [identity.common(who), ORCHESTRATION]
+def session_meta(who, servers, task_scale=None, picture=""):
+    ready = [s["name"] for s in servers if s["name"] in READY_SERVERS]
+    return {"antigravity": {"systemPrompt": {"append": system_prompt(who, task_scale, ready, picture)}, **({"eagerMcpServers": ready} if ready else {})}}
+
+
+def native_skills():
+    """Whether agy itself loads ~/.claude/skills (infra/99-agy-shared.sh writes the entry): then it has full descriptions and /name commands."""
+    try:
+        entries = json.loads((config.HOME / ".gemini/config/skills.json").read_text(encoding="utf-8")).get("entries")
+        return any(os.path.realpath(os.path.expanduser(str(e.get("path")))) == os.path.realpath(skills.folder()) for e in entries)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+def owner_sections():
+    """What Claude takes from ~/.claude/CLAUDE.md and the project hook by itself. The owner's file stays out of other accounts' chats."""
+    sections = []
+    try:
+        text = (config.HOME / ".claude/CLAUDE.md").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        text = ""
+    if text:
+        sections.append("# The owner's server instructions (~/.claude/CLAUDE.md)\n\n" + identity.neutralize(text))
+    root = config.HOME / "agent-system"
+    if (root / "graphify-out/graph.json").is_file():
+        sections.append(GRAPH.format(root=root))
+    return sections
+
+
+def system_prompt(who, task_scale=None, ready=(), picture=""):
+    """The same context a Claude chat gets (common rules, server instructions, personal instructions, memory), worded for agy's own tools."""
+    sections = [identity.common(who, skills=False), ORCHESTRATION, PLAN, TOOL_NAMES]
+    if "laptop-pc" in ready:
+        sections.append(COMPUTER.replace("{picture}", picture))
+    if "server-screen" in ready:
+        sections.append(SERVER_SCREEN)
     if task_scale in identity.VALID_SCALES:
         sections.append(f"Task scale hint for this session: [task-scale: {task_scale}]. Follow this tier unless actual task complexity clearly requires otherwise.")
+    if who == identity.OWNER:
+        sections += owner_sections()
     sections += [title + "\n\n" + identity.neutralize(body) for title, body in personal.parts()]
     sections.append(identity.MEMORY_RULE.format(path=identity.memory_path()))
+    if native_skills():
+        sections.append(SKILLS_NATIVE.format(folder=skills.folder()))
+        return "\n\n".join(sections) + "\n"
     listed = "\n".join(f"- {item['name']}: {item['description']}" for item in skills.catalog())
     if listed:
         sections.append(f"Skills live in {config.HOME / '.claude/skills'}/<name>/SKILL.md. Before your first reply, read the SKILL.md of every skill "
@@ -198,21 +295,16 @@ def stamp():
 class History:
     """Appends Claude-format records to the chat's JSONL file; only one chat writes its own file."""
 
-    def __init__(self, sid, cwd):
+    def __init__(self, sid, cwd, run_id=None, started=None):
         self.sid = sid
         self.cwd = cwd
         folder = Path(config.HISTORY_DIR) / re.sub(r"[^A-Za-z0-9]", "-", cwd)
-        # The portal runs with umask 0117, which would strip the execute bit and make the folder unusable: set the mode outright.
-        missing, probe = [], folder
-        while not probe.exists():
-            missing.append(probe)
-            probe = probe.parent
-        for part in reversed(missing):
-            part.mkdir(exist_ok=True)
-            os.chmod(part, 0o700)
+        private_folder(folder)
         self.path = folder / f"{sid}.jsonl"
         self.last = None
         self.seq = 0
+        self.run_id = str(run_id) if run_id else None
+        self.started = float(started) if isinstance(started, (int, float)) and not isinstance(started, bool) else None
         self.saved_seq = self.read_saved_seq()
 
     def read_saved_seq(self):
@@ -231,13 +323,26 @@ class History:
             except ValueError:
                 continue
             if isinstance(record, dict) and isinstance(record.get("agySeq"), int):
+                if self.run_id is not None:
+                    saved_run = record.get("agyRun")
+                    if saved_run is not None:
+                        return record["agySeq"] if str(saved_run) == self.run_id else 0
+                    ts = record.get("timestamp")
+                    if isinstance(ts, str) and self.started is not None:
+                        try:
+                            rec_ts = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+                        except ValueError:
+                            rec_ts = None
+                        if rec_ts is not None and rec_ts < self.started - 1.0:
+                            return 0
                 return record["agySeq"]
         return 0
 
     def add(self, kind, message=None, **extra):
         uid = str(uuid.uuid4())
         record = {"parentUuid": self.last, "isSidechain": False, "type": kind, "uuid": uid, "timestamp": stamp(),
-                  "sessionId": self.sid, "cwd": self.cwd, "version": "agy", "agySeq": self.seq, **extra}
+                  "sessionId": self.sid, "cwd": self.cwd, "version": "agy", "agySeq": self.seq,
+                  **({"agyRun": self.run_id} if self.run_id else {}), **extra}
         if message is not None:
             record["message"] = message
         self.last = uid
@@ -277,6 +382,8 @@ class AgyChat(agentctl.Chat):
         self.text = ""
         self.thought = ""
         self.tools: dict[str, str] = {}
+        self.servers: tuple[str, ...] = ()
+        self.unset = None
         self.finished: set[str] = set()
         self.usage: dict = {}
         self.writer = None
@@ -286,7 +393,10 @@ class AgyChat(agentctl.Chat):
     def history(self):
         if self.writer is None and self.session_id and self.cwd:
             try:
-                self.writer = History(self.session_id, self.cwd)
+                raw_started = self.meta.get("started")
+                started = float(raw_started) if isinstance(raw_started, (int, float)) and not isinstance(raw_started, bool) else None
+                run_id = f"{started:.6f}" if started is not None else (f"pid-{self.pid}" if self.pid else None)
+                self.writer = History(self.session_id, self.cwd, run_id=run_id, started=started)
             except OSError:
                 log.warning("agy history is not writable for %s", self.name)
         return self.writer
@@ -328,18 +438,27 @@ class AgyChat(agentctl.Chat):
         method = message.get("method")
         if method == "session/prompt":
             self.busy = True
+            self.ending = None
             self.last_activity = time.time()
             self.blocks.clear()
+            self.thinking_blocks.clear()
+            self.block_kinds.clear()
+            self.thinking_tokens = 0
             self.text = ""
             self.thought = ""
             self.tools.clear()
             self.finished.clear()
             self.usage = {}
+            self.preview = None
+            self.thinking_preview = None
+            self.active_tool = None
             self.part += 1
             blocks = (message.get("params") or {}).get("prompt") or []
-            text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+            text = "\n".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"
+                             and (b.get("_meta") or {}).get("portal") != "helpers")
             found = agentctl.MESSAGE_ID.search(text)
             self.turn_id = found[1] if found else uuid.uuid4().hex
+            self.taken.append(self.turn_id)
             self.prompt_id = message.get("id")
             history = self.history() if keep_history else None
             if history and not text.startswith("/compact"):
@@ -377,9 +496,11 @@ class AgyChat(agentctl.Chat):
         self.text = ""
         self.thought = ""
         self.blocks.clear()
-        if parts and history:
+        if (parts or usage) and history:
             counted = {"input_tokens": (usage or {}).get("inputTokens", 0), "output_tokens": (usage or {}).get("outputTokens", 0),
                        "cache_read_input_tokens": (usage or {}).get("cachedReadTokens", 0), "cache_creation_input_tokens": 0} if usage else None
+            if counted is not None and type(usage.get("used")) is int and usage["used"] > 0:
+                counted["context_tokens"] = usage["used"]
             history.assistant(parts, self.current_model, counted, "end_turn" if final else None)
         self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
 
@@ -390,10 +511,11 @@ class AgyChat(agentctl.Chat):
             part = (u.get("content") or {}).get("text")
             if isinstance(part, str):
                 self.busy = True
+                self._finish_thinking_preview()
                 self.text += part
                 self.blocks[0] = self.text
                 self.preview = {"type": "terminal_preview", "sid": self.session_id, "turn_id": self.turn_id, "stream_id": self.stream,
-                                "part_id": f"part-{self.part}", "split": False, "text": self.text, "cols": 400, "source": "agent"}
+                                "part_id": f"part-{self.part}", "split": False, "text": agentctl.transcript.visible(self.text, live=True), "cols": 400, "source": "agent"}
                 self.preview_version += 1
                 self.wake()
         elif kind == "agent_thought_chunk":
@@ -401,23 +523,36 @@ class AgyChat(agentctl.Chat):
             if isinstance(part, str):
                 self.busy = True
                 self.thought += part
+                self.thinking_preview = {"type": "thinking_preview", "sid": self.session_id, "turn_id": self.turn_id, "stream_id": self.stream,
+                                         "part_id": f"part-{self.part}", "text": self.thought, "done": False, "tokens": 0}
+                self.thinking_version += 1
+                self.wake()
         elif kind == "tool_call":
+            self._finish_thinking_preview()
             self.flush(keep_history=keep_history)
+            self.preview = None
+            self.thinking_preview = None
             self.part += 1
             args = u.get("rawInput") if isinstance(u.get("rawInput"), dict) and u.get("rawInput") else (
                 u.get("args") if isinstance(u.get("args"), dict) else {}
             )
             tool_id = str(u.get("toolCallId") or uuid.uuid4().hex)
-            name = str(u.get("name") or u.get("title") or "tool")[:80]
+            name, args = agy_words.spoken(u.get("name") or u.get("title") or "tool", args, self.servers)
+            name = name[:80]
             self.tools[tool_id] = name
+            self.active_tool = name
             history = self.history() if keep_history else None
             if history:
                 history.assistant([{"type": "tool_use", "id": tool_id, "name": name, "input": args}], self.current_model)
             self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
+            self.emit({"type": "agent_state", "sid": self.session_id, "tool": self.active_tool})
         elif kind == "tool_call_update" and u.get("status") in ("completed", "failed"):
             if str(u.get("toolCallId")) in self.finished:
                 return
             self.finished.add(str(u.get("toolCallId")))
+            open_tools = [tid for tid in self.tools if tid not in self.finished]
+            self.active_tool = self.tools[open_tools[-1]] if open_tools else None
+            self.emit({"type": "agent_state", "sid": self.session_id, **({"tool": self.active_tool} if self.active_tool else {})})
             raw = u.get("rawOutput")
             if isinstance(raw, dict):
                 text = str(raw.get("output") or "")
@@ -432,6 +567,12 @@ class AgyChat(agentctl.Chat):
             if history:
                 history.tool_result(str(u.get("toolCallId")), text[:RESULT_CHARS], u.get("status") == "failed")
             self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
+        elif kind == "plan" and isinstance(u.get("entries"), list):
+            rows = [{"content": str(e.get("content") or ""), "status": str(e.get("status") or "pending")} for e in u["entries"] if isinstance(e, dict)]
+            history = self.history() if keep_history else None
+            if history and rows:
+                history.assistant([{"type": "tool_use", "id": uuid.uuid4().hex, "name": "TodoWrite", "input": {"todos": rows}}], self.current_model)
+            self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
         elif kind == "usage_update":
             usage = ((u.get("_meta") or {}).get("antigravity") or {}).get("turnUsage")
             self.usage = {"used": u.get("used", 0), "size": u.get("size", 0), **(usage or {})}
@@ -445,6 +586,9 @@ class AgyChat(agentctl.Chat):
         failed = "error" in message
         usage = {**self.usage, **(result.get("usage") or {})}
         history = self.history() if keep_history else None
+        self._finish_thinking_preview()
+        if not self.compacting:
+            self.ending = {"text": str((message.get("error") or {}).get("message") or "") if failed else self.text, "failed": failed, "aborted": stop == "cancelled"}
         if failed:
             self.flush(keep_history=keep_history)
             if history:
@@ -455,17 +599,24 @@ class AgyChat(agentctl.Chat):
                 history.user(INTERRUPTED)
         if history:
             history.turn_end()
-        if self.compacting and history:
-            history.add("system", subtype="compact_boundary")
+        if self.compacting and not failed and stop != "cancelled":
+            if history:
+                history.add("system", subtype="compact_boundary", compactMetadata={"trigger": "manual"})
             self.compacted = True
+            self.compact_done += 1
+        service = self.compacting
         if self.compacted:
             self.compacted = False
-        else:
+        elif stop != "cancelled" and not persistent.quiet(self):
+            self.answer_ready()
             self.call_user("The answer is ready" if not failed else "Antigravity stopped with an error")
         self.busy = False
         self.compacting = False
+        self.compact_info = None
+        self.active_tool = None
         self.prompt_id = None
         self._turn_done.set()
+        self.turn_over(failed, service)
         self.last_activity = time.time()
         self.requests.clear()
         self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
@@ -483,11 +634,12 @@ class AgyChat(agentctl.Chat):
         )
         live = self.seq > self.live_after
         if owner and allow:
+            closed = deny and any(_secret(p) for p in _paths(raw, tool.get("locations"), self.cwd or config.HOME))
             if live:
-                keep(asyncio.get_running_loop().create_task(self.reply_permission(message.get("id"), allow)))
+                keep(asyncio.get_running_loop().create_task(self.reply_permission(message.get("id"), deny if closed else allow)))
             return
         if not owner:
-            verdict = _guest_policy(tool, raw, tool.get("locations") or [], self.meta.get("owner") or "", self.cwd)
+            verdict = _guest_policy(tool, raw, tool.get("locations") or [], self.meta.get("owner") or "", self.cwd, self.acp or "", self.picture())
             if verdict == "deny":
                 if live:
                     keep(asyncio.get_running_loop().create_task(self.reply_permission(message.get("id"), deny)))
@@ -496,7 +648,8 @@ class AgyChat(agentctl.Chat):
                 if live:
                     keep(asyncio.get_running_loop().create_task(self.reply_permission(message.get("id"), allow)))
                 return
-        self.requests[message.get("id")] = {"tool_name": str(tool.get("name") or tool.get("title") or "tool"), "input": raw,
+        name, given = agy_words.spoken(tool.get("name") or tool.get("title") or "tool", raw, self.servers)
+        self.requests[message.get("id")] = {"tool_name": name, "input": given,
                                             "display_name": str(tool.get("title") or tool.get("name") or "tool"),
                                             "allow": allow, "deny": deny}
         self.asked = []
@@ -508,6 +661,9 @@ class AgyChat(agentctl.Chat):
         await self.send_line({"jsonrpc": "2.0", "id": rid, "result": {"outcome": outcome}})
 
     def ended(self, code):
+        if self.session_id:
+            with contextlib.suppress(OSError):  # the service may only read there; browser_mcp removes its own file when it stops
+                Path(self.picture()).unlink(missing_ok=True)
         for future in self.rpc_futures.values():
             if not future.done():
                 future.set_exception(TmuxError(409, "Antigravity has stopped"))
@@ -532,8 +688,10 @@ class AgyChat(agentctl.Chat):
         """Initialise the process, open or load the agy session, set the chosen model and level, and remember the session for wake-ups."""
         await self.rpc("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, 60)
         who = self.meta.get("sender") or identity.sender()
-        meta = {"antigravity": {"systemPrompt": {"append": system_prompt(who, self.meta.get("task_scale"))}}}
-        servers = await asyncio.to_thread(mcp_servers, who)
+        picture = self.picture()
+        servers = await asyncio.to_thread(mcp_servers, who, picture)
+        self.servers = tuple(s["name"] for s in servers)
+        meta = session_meta(who, servers, self.meta.get("task_scale"), picture)
         folder = self.cwd or str(config.HOME)
         if self.acp:
             self.loading_session = True
@@ -565,6 +723,9 @@ class AgyChat(agentctl.Chat):
             self.meta["effort"] = chosen_effort
         await self.hub.call({"op": "meta", "name": self.name, "meta": {k: self.meta.get(k, "") for k in ("model", "effort", "model_state")}})
         self.ready = True
+
+    def picture(self):
+        return picture_file(self.session_id) if self.session_id else ""
 
     def remember(self):
         sid = self.session_id
@@ -605,6 +766,9 @@ class AgyChat(agentctl.Chat):
                         error.model_unchanged = True
                         raise
                     log.warning("agy refused %s=%s: %s", option, value, error.detail)
+                    if option == "model":
+                        self.unset = (model, effort)
+                        break
                 else:
                     opts = reply.get("configOptions") if isinstance(reply, dict) else None
                     if isinstance(opts, list):
@@ -620,18 +784,34 @@ class AgyChat(agentctl.Chat):
             raise TmuxError(409, "Antigravity is waiting for your answer to a question")
         if not self.acp:
             raise TmuxError(409, "Antigravity is not ready yet; try again in a moment")
+        providers.check("agy")
+        if self.unset:
+            # agy knows no models until it has reached Google once, and a turn without a model ends in an error nobody understands.
+            try:
+                await self.configure(*self.unset, strict=True)
+            except TmuxError:
+                raise TmuxError(503, "Antigravity cannot reach Google right now. Send the message again in a minute.")
+            self.unset = None
         self._turn_done.clear()
         self.busy = True
         self.last_activity = time.time()
         self.rid += 1
+        prompt = [{"type": "text", "text": text}]
+        chosen = commands.for_agy(text)
+        if chosen:
+            prompt.insert(0, {"type": "text", "text": chosen, "_meta": {"portal": "helpers"}})
+        for note in (helpers.directive(self.meta.get("helpers")), helpers_hook.server_load(), ext.context_note(self.session_id or "")):
+            if note:
+                prompt.append({"type": "text", "text": note, "_meta": {"portal": "helpers"}})
         payload = {"jsonrpc": "2.0", "id": self.rid, "method": "session/prompt",
-                   "params": {"sessionId": self.acp, "prompt": [{"type": "text", "text": text}]}}
+                   "params": {"sessionId": self.acp, "prompt": prompt}}
         try:
             await self.send_line(payload)
         except TmuxError:
             self.busy = False
             self._turn_done.set()
             raise
+        persistent.heard(self, text)
         await self.touch()
         keep(asyncio.create_task(self.nudge(self.turn_id)))
 
@@ -682,7 +862,7 @@ class AgyChat(agentctl.Chat):
             for row in rows:
                 if row.get("engine") != "agy":
                     row["enabled"] = False
-        chosen = self.meta.get("model") or self.current_model or "gemini-4-hydrogen"
+        chosen = self.meta.get("model") or self.current_model or "gemini-helium"
         return models.filter_menu_for_user({"models": rows, "selected": chosen, "checked": chosen, "effort": self.meta.get("effort") or None,
                                             "total": len(rows), "source": "agy"})
 
@@ -691,14 +871,13 @@ class AgyChat(agentctl.Chat):
             busy = TmuxError(409, "Antigravity must be idle")
             busy.model_unchanged = True
             raise busy
-        if model is not None and models.engine_of(model) != "agy":
-            refused = TmuxError(409, "This chat runs on Antigravity: start a new chat to use a Claude model")
-            refused.model_unchanged = True
-            raise refused
+        self.check_change(model, effort)
         target = model or self.meta.get("model") or self.current_model
-        allowed = models.efforts_for_user(target)
-        if effort is not None and allowed and effort not in allowed:
-            raise TmuxError(400, f"{models.label(target)} does not take the {effort} effort level")
+        current = self.meta.get("model") or self.current_model
+        compacted = False
+        if model is not None and model != current and await asyncio.to_thread(self._should_compact_before_switch, current, model):
+            compacted = await self._compact_for_switch()
+        self._stage("switching")
         confirmed_effort = await self.configure(model if model is not None else None, effort, strict=True)
         if model is not None:
             self.meta["model"] = model
@@ -712,7 +891,19 @@ class AgyChat(agentctl.Chat):
         await asyncio.to_thread(self.save_choice)
         data = self.menu()
         label = next((r["label"] for r in data["models"] if r["id"] == data["selected"]), data["selected"])
-        return {**data, "model": model or data["selected"], "model_state": "cli_confirmed", "cli_model": label, "compacted": False}
+        return {**data, "model": model or data["selected"], "model_state": "cli_confirmed", "cli_model": label, "compacted": compacted}
+
+    def _should_compact_before_switch(self, current, target):
+        """A cache belongs to one model (measured: the new model reads nothing from it), and Google keeps a chat's cache for hours,
+        so a big chat is compacted on the model that has it cached before another model must read the whole chat anew."""
+        if not current or not target or current == target:
+            return False
+        used = self.usage.get("used") if isinstance(getattr(self, "usage", None), dict) else None
+        if type(used) is not int or used <= 0:
+            sid = getattr(self, "session_id", None)
+            path = agentctl.transcript.locate(config.HISTORY_DIR, sid) if sid else None
+            used = agentctl.transcript.context_tokens(path)[0] if path is not None else 0
+        return used > agentctl.COMPACT_SWITCH_TOKENS
 
     async def load_models(self):
         self.ready = bool(self.acp) or self.ready
@@ -725,7 +916,7 @@ async def start(hub, name, cwd, who, tag, model, effort, meta_extra=None):
     meta = {"sid": tag or "", "owner": users.uid(), "sender": who, "login": users.login.get() or "", "started": now, "last_used": now,
             "model": model or "", "effort": effort or "", "model_state": "launch_requested" if model else "", "engine": "agy",
             "acp": record.get("acp") or "", **(meta_extra or {})}
-    chat = await hub.start(name, cwd, command(), environment(), meta)
+    chat = await hub.start(name, cwd, command(), environment(who), meta)
     try:
         await chat.handshake(model, effort)
     except Exception:
@@ -741,7 +932,7 @@ async def start(hub, name, cwd, who, tag, model, effort, meta_extra=None):
 
 USAGE_FRESH = 90.0
 USAGE_KEEP_DELAY = 5.0
-USAGE_KEEP_EVERY = 60.0
+USAGE_KEEP_EVERY = 300.0  # an open page asks by itself after USAGE_FRESH seconds
 _usage: dict = {"at": 0.0, "rows": [], "loaded": False}
 _usage_lock = asyncio.Lock()
 _usage_flight: dict = {"task": None}
@@ -812,6 +1003,7 @@ async def _fetch_usage(hub):
         holder.apply = lambda seq, d, line: lines.append(line) if d == "out" else None
         holder.ended = lambda code: done.set()
         name = "agyusage-" + uuid.uuid4().hex[:12]
+        spawned = False
         try:
             await hub.ensure()
             hub.chats[name] = holder
@@ -819,11 +1011,18 @@ async def _fetch_usage(hub):
                                     "env": environment(), "meta": {"service": "agyusage"}})
             if not reply.get("ok"):
                 return _settle_usage(_usage["rows"], time.time())
+            spawned = True
             await hub.call({"op": "attach", "name": name, "after": 0})
             await asyncio.wait_for(done.wait(), 30)
         except Exception:
             return _settle_usage(_usage["rows"], time.time())
         finally:
+            if spawned and not done.is_set():
+                try:
+                    await hub.call({"op": "kill", "name": name})
+                    await asyncio.wait_for(done.wait(), 8)
+                except Exception:
+                    pass
             try:
                 await hub.call({"op": "forget", "name": name})
             except Exception:

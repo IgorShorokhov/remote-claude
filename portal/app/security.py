@@ -13,22 +13,17 @@ READ = frozenset({"GET", "HEAD"})
 BACKUP_OWNER = config.OWNER_EMAIL
 
 TABS = (
-    ("chat", "Chat"),
-    ("browser", "Browser"),
     ("code", "Code"),
     ("rustvy", "Rustvy · OpenCode"),
     ("backup", "API Agent"),
-    ("prompts", "Prompts"),
     ("skills", "Skills"),
     ("instructions", "System instructions"),
     ("memory", "Memory"),
-    ("history", "History"),
     ("devices", "Computers"),
-    ("pc", "PC"),
-    ("sync", "Sync"),
     ("vpn", "VPN"),
-    ("ubuntu", "Ubuntu Server"),
+    ("ubuntu", "VPS screen"),
     ("access", "Access"),
+    ("requests", "Requests"),
     ("settings", "Settings"),
 )
 OWNER_TABS = frozenset({"ubuntu", "access"})
@@ -39,8 +34,8 @@ TABS_BY_ROLE = {
     "user": [t[0] for t in TABS if t[0] not in OWNER_TABS or t[0] in SHARED_TABS],
 }
 USER_API = ("/api/models", "/api/usage", "/api/sessions", "/api/chats", "/api/consoles", "/api/history",
-            "/api/prompts", "/api/prefs", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices",
-            "/api/rustvy", "/api/rustvy-opencode", "/api/backup", "/api/backup-opencode", "/api/pc", "/api/sync")
+            "/api/prefs", "/api/speech", "/api/uploads", "/api/dirs", "/api/devices",
+            "/api/rustvy", "/api/rustvy-opencode", "/api/backup", "/api/backup-opencode")
 USER_API_SUBPATHS = ("/api/personal", "/api/term")
 BACKUP_ADMIN_PATHS = frozenset({"/api/backup/auto-model", "/api/backup/auto-compact", "/api/backup/decision-key", "/api/backup/config"})
 
@@ -50,7 +45,7 @@ PUBLIC_EXT = frozenset({("POST", "/ext/device"), ("POST", "/ext/poll"), ("POST",
                         ("GET", "/ext/enter"), ("GET", "/ext/verify")})
 # The browser extension's socket proves itself with a browser-kind token in its first message (browser_bridge.py).
 PUBLIC_WS = frozenset({"/ext/bridge"})
-PUBLIC_GATES = frozenset({accounts.GATE, accounts.EDUCATION_GATE, accounts.BROWSER_GATE})
+PUBLIC_GATES = frozenset({accounts.EDUCATION_GATE})
 EDUCATION_AI_PREFIX = "/api/education/ai/"
 RAW_UPLOAD = "/api/uploads/raw"
 RAW_UPLOAD_BACKUP = re.compile(r"/api/(?:backup|backup-opencode)/chats/[0-9a-f]{32}/uploads/raw")
@@ -75,7 +70,7 @@ def allowed_roles(method: str, path: str) -> frozenset[str]:
         # The VPN page with the Happ subscription is everyone's; the WARP switch under it stays the owner's (decision 244).
         if path == "/api/vpn" and method in READ:
             return ANY
-        # Caddy asks whether this account may open the shared Chat desktop (decision 229).
+        # Caddy asks whether this account may open Education (decision 229).
         if path in PUBLIC_GATES and method in READ:
             return ANY
         if path == "/api/rustvy/config" or path in BACKUP_ADMIN_PATHS:
@@ -191,7 +186,7 @@ class AuthMiddleware:
         if (path == "/api/backup" or path.startswith("/api/backup/") or path == "/api/backup-opencode" or path.startswith("/api/backup-opencode/")) and not is_owner_admin and accounts.section_denied(email, "backup"):
             await self._deny(kind, send, 403)
             return
-        # Access and Ubuntu Server are the owner's alone; a closed grantable section is refused for other accounts (decision 229).
+        # Access and VPS screen are the owner's alone; a closed grantable section is refused for other accounts (decision 229).
         if ((path.startswith("/api/access") and path not in PUBLIC_GATES) or path == "/api/ubuntu" or path.startswith("/api/ubuntu/")) and email != accounts.owner():
             await self._deny(kind, send, 403)
             return

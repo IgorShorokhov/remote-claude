@@ -7,14 +7,22 @@ from pathlib import Path
 from . import config, users
 
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,190}(?:\[1m\])?")
-LATEST = {'opus': 'claude-opus-5-5', 'sonnet': 'claude-sonnet-5-5', 'haiku': 'claude-haiku-5-5', 'fable': 'claude-fable-5-2'}
+LATEST = {'opus': 'claude-opus-5-6', 'sonnet': 'claude-sonnet-5-6', 'haiku': 'claude-haiku-5-5', 'fable': 'claude-fable-5-2'}
 DEFAULT = LATEST['sonnet']
 DEFAULT_EFFORT = 'low'
+TEMPORARY_EFFORT = 'medium'
 ALIASES = tuple(LATEST.values()) + ('claude-fable-5-1',)
+# Opus and Sonnet the portal no longer offers. A chat saved on one of them starts on its family's current model,
+# as the Claude CLI moves saved 5.5 picks to 5.6 (CLI 2.1.354).
+RETIRED = {
+    **dict.fromkeys(('claude-opus-5-5', 'claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5',
+                     'claude-opus-4-1', 'claude-opus-4'), 'opus'),
+    **dict.fromkeys(('claude-sonnet-5-5', 'claude-sonnet-5', 'claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-sonnet-4'), 'sonnet'),
+}
 OBSERVED_SUFFIX = re.compile(r'(?:\[1m\]|-\d{8})+$')
 OPUSPLAN = 'opusplan'
-NOTES = {'claude-fable-5-2': 'Pro launch offer until Nov 16, then usage credits', 'claude-fable-5-1': 'Needs usage credits', OPUSPLAN: 'Opus in plan mode, Sonnet otherwise'}
-FULL_RE = re.compile(r'claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?')
+NOTES = {'claude-fable-5-2': 'May need usage credits', 'claude-fable-5-1': 'May need usage credits', OPUSPLAN: 'Opus in plan mode, Sonnet otherwise'}
+FULL_RE = re.compile(r'claude-(opus|sonnet|haiku|fable)-(\d{1,2})(?:-(\d{1,2}))?(?:-\d{8})?(?:\[1m\])?')
 LABEL_RE = re.compile(r'(Opus|Sonnet|Haiku|Fable) (\d+)(?:\.(\d+))?')
 MANAGED_SETTINGS = Path('/etc/claude-code/managed-settings.json')
 ENV_KEYS = ('ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_CUSTOM_MODEL_OPTION',
@@ -26,22 +34,26 @@ ENV_KEYS = ('ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_MODEL', 'ANTHROPIC_CUSTOM_MODE
 GOOGLE = (
     ('gemini-4-neon', 'Gemini 4 Neon', ('low', 'medium', 'high', 'xhigh'), 'gemini-4-neon'),
     ('gemini-4-carbon', 'Gemini 4 Carbon', ('low', 'medium', 'high'), 'gemini-4-carbon'),
+    ('gemini-helium', 'Gemini Helium', ('low', 'medium', 'high', 'xhigh'), 'gemini-helium'),
     ('gemini-4-hydrogen', 'Gemini 4 Hydrogen', ('low', 'medium', 'high', 'xhigh'), 'gemini-4-hydrogen'),
     ('gemini-pro-orchestrator-neon', 'Orchestrator (Neon)', (), 'gemini-pro-orchestrator-neon'),
     ('gemini-pro-orchestrator', 'Orchestrator (Carbon)', (), 'gemini-pro-orchestrator'),
-    ('gemini-pro-orchestrator-argon', 'Orchestrator (Argon)', (), 'gemini-pro-orchestrator-argon'),
     ('agy:claude-opus-5-5', 'Opus 5.5 (Google)', ('low', 'medium', 'high'), 'claude-opus-5-5'),
     ('agy:claude-sonnet-5-5', 'Sonnet 5.5 (Google)', ('low', 'medium', 'high'), 'claude-sonnet-5-5'),
 )
 GOOGLE_IDS = {row[0]: row for row in GOOGLE}
+# Gone from `agy models` (agy 1.6.1 answers "Unknown model ID"; Google sends Argon requests to Carbon since 15 December 2026). Not offered any
+# more; a chat saved on one keeps its name in the history and runs on the model in the second place.
+GOOGLE_RETIRED = {'gemini-pro-orchestrator-argon': ('Orchestrator (Argon)', 'gemini-pro-orchestrator')}
 
 
 def engine_of(value):
     """Which process runs a model: `agy` for the Google families, `claude` for everything else."""
-    return 'agy' if isinstance(value, str) and value in GOOGLE_IDS else 'claude'
+    return 'agy' if isinstance(value, str) and (value in GOOGLE_IDS or value in GOOGLE_RETIRED) else 'claude'
 
 
 def agy_model_id(value: str | None) -> str | None:
+    value = GOOGLE_RETIRED[value][1] if value in GOOGLE_RETIRED else value
     return GOOGLE_IDS[value][3] if value in GOOGLE_IDS else value
 
 
@@ -53,6 +65,16 @@ def canonical(value):
     return LATEST.get(value, value) if isinstance(value, str) else value
 
 
+def retired(value):
+    return isinstance(value, str) and OBSERVED_SUFFIX.sub('', value) in RETIRED
+
+
+def current(value):
+    """The model a chat runs on: an alias or a retired Opus or Sonnet becomes its family's current model."""
+    value = canonical(value)
+    return LATEST[RETIRED[OBSERVED_SUFFIX.sub('', value)]] if retired(value) else value
+
+
 def observed(value):
     return OBSERVED_SUFFIX.sub('', value) if isinstance(value, str) else value
 
@@ -60,6 +82,8 @@ def observed(value):
 def label(value):
     if value in GOOGLE_IDS:
         return GOOGLE_IDS[value][1]
+    if value in GOOGLE_RETIRED:
+        return GOOGLE_RETIRED[value][0]
     if value in (None, 'default'):
         return 'Model not saved'
     if value == OPUSPLAN:
@@ -106,7 +130,7 @@ def catalog():
     rows = {}
 
     def add(value, source):
-        value = canonical(value)
+        value = current(value)
         if valid(value) and value != 'default':
             rows.setdefault(value, {
                 'id': value, 'label': label(value), 'source': source,
@@ -138,28 +162,36 @@ def catalog():
             'note': 'Configured options only. Check the active model with /status.'}
 
 
+def offered_by_cli(value):
+    """A dated or older Claude model from the menu of the CLI: a chat that was switched to it must also wake on it."""
+    if not isinstance(value, str) or not FULL_RE.fullmatch(value):
+        return False
+    return not any(isinstance(settings(path).get('availableModels'), list) for path in (MANAGED_SETTINGS, config.HOME / '.claude/settings.json'))
+
+
 def validate(value):
     if value is None:
         return None
-    value = canonical(value)
-    if not valid(value) or value not in {m['id'] for m in catalog()['models']}:
+    value = current(value)
+    if not valid(value) or value not in {m['id'] for m in catalog()['models']} and not offered_by_cli(value):
         from .tmuxctl import TmuxError
         raise TmuxError(400, 'Model not in configured list')
     return value
 
 
-# Effort levels per model, as the Claude CLI's own model table states them (CLI 2.1.326, read-only from the binary, 25 November 2026).
+# Effort levels per model, as the Claude CLI's own model table states them (CLI 2.1.326, read-only from the binary, 25 November 2026;
+# Opus 5.6 and Sonnet 5.6 from the effort page of the Claude docs, 21 December 2026).
 # A model not in the table keeps all five levels: the CLI refuses what it does not take, and the answer shows in the chat.
 ALL_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 NO_XHIGH = ('low', 'medium', 'high', 'max')
 EFFORTS = {
+    'claude-opus-5-6': ALL_EFFORTS, 'claude-sonnet-5-6': ALL_EFFORTS,
     'claude-opus-5-5': ALL_EFFORTS, 'claude-opus-5': ALL_EFFORTS, 'claude-opus-4-8': ALL_EFFORTS, 'claude-opus-4-7': ALL_EFFORTS,
     'claude-opus-4-6': NO_XHIGH, 'claude-sonnet-5-5': ALL_EFFORTS, 'claude-sonnet-5': ALL_EFFORTS, 'claude-sonnet-4-6': NO_XHIGH,
     'claude-haiku-5-5': ALL_EFFORTS, 'claude-fable-5-2': ALL_EFFORTS, 'claude-fable-5-1': ALL_EFFORTS, 'claude-fable-5': ALL_EFFORTS,
 }
 # Models the CLI's own "More models" list holds and the portal did not offer before. Mythos is a preview and is left out.
-EXTRA = (('claude-opus-5', 'Opus 5'), ('claude-opus-4-8', 'Opus 4.8'), ('claude-opus-4-7', 'Opus 4.7'), ('claude-opus-4-6', 'Opus 4.6'),
-         ('claude-sonnet-5', 'Sonnet 5'), ('claude-sonnet-4-6', 'Sonnet 4.6'), ('claude-fable-5', 'Fable 5'))
+EXTRA = (('claude-fable-5', 'Fable 5'),)
 
 
 def efforts_for(model) -> tuple:
@@ -169,6 +201,8 @@ def efforts_for(model) -> tuple:
         return ALL_EFFORTS
     if value in GOOGLE_IDS:
         return GOOGLE_IDS[value][2]
+    if value in GOOGLE_RETIRED:
+        return efforts_for(GOOGLE_RETIRED[value][1])
     return EFFORTS.get(value or '', ALL_EFFORTS)
 
 
@@ -191,37 +225,44 @@ def is_guest() -> bool:
     return not users.is_primary()
 
 
+def provider_on(value: str | None) -> bool:
+    """Whether the vendor behind a model is switched on. Nothing chosen yet and Auto belong to no vendor: each launch picks one that works."""
+    from . import providers
+    return value in (None, 'auto') or providers.enabled(engine_of(value))
+
+
+def refusal(value: str | None) -> str:
+    from . import providers
+    return 'Model not allowed for your account' if provider_on(value) else providers.reason(engine_of(value))
+
+
 def allowed_for_user(value: str | None) -> bool:
-    """Guests may use Opus, Opus Plan Mode, Sonnet, Haiku, Auto, and agy models; Fable stays owner-only."""
-    if not is_guest() or value in (None, 'default', 'auto'):
-        return True
-    if value in GOOGLE_IDS:
-        return True
-    canon = canonical(value)
-    if not isinstance(canon, str):
+    if not provider_on(value):
         return False
-    if canon == OPUSPLAN:
+    if not is_guest():
         return True
-    match = FULL_RE.fullmatch(canon)
-    if match:
-        return match.group(1) in GUEST_FAMILIES
-    return 'fable' not in canon.lower()
+    from . import policy
+    return policy.model_allowed(value)
 
 
 def clamp_model_for_user(value: str | None) -> str:
-    if value in (None, 'default'):
+    if value not in (None, 'default') and allowed_for_user(current(value)):
+        return current(value)
+    if allowed_for_user(DEFAULT):
         return DEFAULT
-    if allowed_for_user(value):
-        return canonical(value)
-    return DEFAULT
+    items = [m for m in catalog()['models'] if m.get('id') not in (None, 'default', 'auto') and allowed_for_user(m['id'])]
+    anthropic = next((m['id'] for m in items if m.get('group') == 'Anthropic'), None)
+    return anthropic or (items[0]['id'] if items else DEFAULT)
 
 
 def efforts_for_user(model) -> tuple:
     levels = efforts_for(model)
     if not levels or not is_guest():
         return levels
-    filtered = tuple(level for level in levels if level in GUEST_EFFORTS)
-    return filtered or GUEST_EFFORTS
+    from . import policy
+    allowed = policy.allowed_efforts()
+    filtered = tuple(level for level in levels if level in allowed)
+    return filtered or allowed
 
 
 def fit_effort_for_user(model, effort) -> str:
@@ -235,8 +276,12 @@ def fit_effort_for_user(model, effort) -> str:
 
 
 def filter_menu_for_user(data: dict) -> dict:
-    if not is_guest() or not isinstance(data, dict):
+    from . import providers
+    off = providers.off()
+    if not isinstance(data, dict) or not (off or is_guest()):
         return data
+    if off:
+        data = {**data, 'off': off}
     rows = data.get('models')
     if not isinstance(rows, list):
         return data
@@ -252,6 +297,14 @@ def filter_menu_for_user(data: dict) -> dict:
             item['efforts'] = list(efforts_for_user(rid))
         filtered.append(item)
     out = {**data, 'models': filtered}
+    preferred = out.get('preferred')
+    if preferred is not None and not allowed_for_user(preferred):
+        non_auto = [r for r in filtered if r.get('id') not in (None, 'default', 'auto')]
+        anthropic = next((r['id'] for r in non_auto if r.get('group') == 'Anthropic'), None)
+        if anthropic:
+            out['preferred'] = anthropic
+        elif non_auto:
+            out['preferred'] = non_auto[0]['id']
     if 'total' in out:
         out['total'] = len(filtered)
     return out
@@ -263,10 +316,14 @@ def merge_rows(cli_rows: list[dict]) -> list[dict]:
     for entry in cli_rows:
         value = entry.get('value')
         ident = value if value in ('default', OPUSPLAN) else (entry.get('resolvedModel') or value)
+        name = entry.get('displayName') or ident
+        if ident != 'default' and retired(ident):
+            ident = current(ident)
+            name = label(ident)
         if not isinstance(ident, str) or ident in seen:
             continue
         seen.add(ident)
-        row = {'id': ident, 'label': entry.get('displayName') or ident, 'position': len(rows) + 1, 'enabled': True}
+        row = {'id': ident, 'label': name, 'position': len(rows) + 1, 'enabled': True}
         if ident != 'default':
             row['efforts'] = list(efforts_for(ident))
             row['engine'] = 'claude'

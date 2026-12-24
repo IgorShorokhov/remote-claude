@@ -1,18 +1,18 @@
-# Агент для компьютера
+# Computer agent
 
-Через него Claude из чатов портала запускает команды и правит файлы на компьютере владельца аккаунта (Windows, Linux, macOS). Решение 217.
+Through it Claude in the portal chats runs commands and edits files on the account owner's computer (Windows, Linux, macOS). Decision 217.
 
 ```
-Claude (чат) ──MCP stdio──► pc_mcp.py ──unix-сокет──► портал (browser_bridge.py)
-                                                          │ WebSocket /ext/bridge, токен вида pc
-                                                          ▼
-                                            portal_agent.py на компьютере (исходящее соединение)
+Claude (chat) ──MCP stdio──► pc_mcp.py ──unix socket──► portal (browser_bridge.py)
+                                                           │ WebSocket /ext/bridge, token of kind pc
+                                                           ▼
+                                             portal_agent.py on the computer (outgoing connection)
 ```
 
-- `portal_agent.py`: один файл, стандартная библиотека, Python 3.9+. Команды `setup`, `run`, `pause`, `resume`, `status`, `uninstall`.
-- `setup_windows.cmd`, `setup_unix.sh`: шаблоны установщиков; портал подставляет адрес, агента (base64) и закреплённую сборку Python (`python-embed.json`: версия, адреса и SHA-256 для amd64 и arm64). Скачивание: `GET /api/devices/download/windows|unix|agent`.
-- Windows: ставится для пользователя в `%LOCALAPPDATA%\ClaudePortal` без прав администратора, свой Python embeddable, автозапуск в `HKCU\...\Run`, ярлыки в меню «Пуск» (Pause, Resume, Status, Remove). Linux: unit systemd пользователя или XDG autostart; macOS: LaunchAgent.
-- Журнал `activity.log` рядом с настройками: время и команда или путь, содержимое файлов не пишется. Пауза: файл `paused`.
-- Обновление агента: поднять `VERSION` в `portal_agent.py` и выложить портал. Компьютер со старой версией при подключении получает новый файл с SHA-256, проверяет его, сохраняет старый как `portal_agent.py.bak` и перезапускается (решение 226). В окне настроек это можно выключить. Агенты до 0.3.2 обновляются вручную.
-- Обновить закреплённый Python: скачать новый embeddable, посчитать SHA-256, поправить `python-embed.json`.
-- Проверка: `portal/tests/test_pc_agent.py` (настоящий сервер и процессы агента под Linux). Ветки Windows проверены только по построению команд.
+- `portal_agent.py`: one file, standard library only, Python 3.9+. Commands `setup`, `run`, `pause`, `resume`, `status`, `uninstall`.
+- `setup_windows.cmd`, `setup_unix.sh`: installer templates; the portal fills in the address, the agent (base64) and a pinned Python build (`python-embed.json`: version, addresses and SHA-256 for amd64 and arm64). Download: `GET /api/devices/download/windows|unix|agent`.
+- Windows: installed per user in `%LOCALAPPDATA%\ClaudePortal` without administrator rights, with its own embeddable Python, autostart in `HKCU\...\Run`, Start menu shortcuts (Pause, Resume, Status, Remove). Linux: a systemd user unit or XDG autostart. macOS: a LaunchAgent.
+- The `activity.log` next to the settings records the time and the command or path, never file contents. Pause: the `paused` file.
+- Updating the agent: raise `VERSION` in `portal_agent.py` and deploy the portal. A computer with an older version gets the new file with its SHA-256 on connect, checks it, keeps the old one as `portal_agent.py.bak` and restarts (decision 226). This can be switched off in the settings window. Agents older than 0.3.2 are updated by hand.
+- Updating the pinned Python: download the new embeddable package, compute SHA-256, edit `python-embed.json`.
+- Test: `portal/tests/test_pc_agent.py` (a real server and agent processes on Linux). The Windows branches are only checked by how commands are built.

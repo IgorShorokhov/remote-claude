@@ -3,6 +3,7 @@ import math
 import os
 import tempfile
 import threading
+import time
 from functools import wraps
 from pathlib import Path
 
@@ -51,10 +52,27 @@ def check_writable() -> None:
             Path(path).unlink(missing_ok=True)
 
 
+SETTLED_NS = 50_000_000
+_cache: dict[Path, tuple[int, dict]] = {}
+
+
 @storage_operation
 def load() -> dict:
-    result = {}
+    """Every page asks for this list every few seconds. A record is saved by replacing its file, which changes the folder's time."""
     root = prepare_directory()
+    stamp = root.stat().st_mtime_ns
+    kept = _cache.get(root)
+    if kept is None or kept[0] != stamp:
+        kept = (stamp, _read_all(root))
+        if time.time_ns() - stamp > SETTLED_NS:
+            _cache[root] = kept
+        else:
+            _cache.pop(root, None)
+    return {sid: dict(record) for sid, record in kept[1].items()}
+
+
+def _read_all(root: Path) -> dict:
+    result = {}
     for path in root.glob('*.json'):
         if not UUID_RE.fullmatch(path.stem) or path.is_symlink():
             continue

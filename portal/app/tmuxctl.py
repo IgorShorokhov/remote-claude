@@ -6,7 +6,7 @@ import shutil
 import time
 from pathlib import Path
 
-from . import agentctl, config, fsroots, identity, models, ownership, temporary, users
+from . import agentctl, chat_lifecycle, config, fsroots, helpers, identity, models, ownership, temporary, users
 from .errors import TmuxError
 
 NAME_NEW_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,23}")
@@ -179,13 +179,6 @@ async def claude_count(proc_root: Path = Path("/proc")) -> tuple[int, set[str]]:
     return len(names), names
 
 
-async def shell_only(name: str) -> bool:
-    pids = (await pane_pids()).get(name, [])
-    table = await asyncio.to_thread(_proc_table, Path('/proc'))
-    return (len(pids) == 1 and table.get(pids[0], (0, ''))[1] in ('bash', 'sh', 'zsh', 'fish')
-            and not any(parent == pids[0] for parent, _ in table.values()))
-
-
 def claude_starting(name: str) -> bool:
     started = _recent_claude.get(name)
     return started is not None and time.monotonic() - started <= RECENT_TTL
@@ -203,8 +196,9 @@ async def option(name: str, key: str) -> str | None:
     return out
 
 
-async def occupied_names(items: list[dict]) -> set[str]:
-    _, names = await claude_count()
+async def occupied_names(items: list[dict], names: set[str] | None = None) -> set[str]:
+    if names is None:
+        _, names = await claude_count()
     now = time.monotonic()
     existing = {i["name"] for i in items}
     for n, t in list(_recent_claude.items()):
@@ -212,10 +206,6 @@ async def occupied_names(items: list[dict]) -> set[str]:
             del _recent_claude[n]
     starting = {i['name'] for i in items if 0 <= time.time() - i.get('started', 0) <= RECENT_TTL}
     return (names | set(_recent_claude) | starting) & existing
-
-
-async def _claude_total(items: list[dict]) -> int:
-    return len(await occupied_names(items))
 
 
 def session_limit():
@@ -246,6 +236,9 @@ async def _create_unlocked(
     effort: str | None = None,
     task_scale: str | None = None,
 ) -> None:
+    if start_claude:
+        from . import providers
+        providers.check(models.engine_of(model))
     who = identity.sender()
     items = await require_server(all_users=True)
     if any(i["name"] == name for i in items):
@@ -334,7 +327,19 @@ async def _create_unlocked(
             raise TmuxError(500, "Claude Code not started; slot released")
 
 
+def _helpers_mode(tag) -> str:
+    try:
+        from . import policy
+        mode = helpers.mode_of(chat_lifecycle.load().get(tag or ""))
+        return mode if policy.helper_mode_allowed(mode) else helpers.DEFAULT
+    except Exception:
+        return helpers.DEFAULT
+
+
 async def _create_agent(name, cwd, command, tag, model, effort, who, task_scale=None) -> None:
+    mode = await asyncio.to_thread(_helpers_mode, tag)
+    if mode != helpers.DEFAULT:
+        task_scale = None
     real = Path(os.path.realpath(cwd))
     inside = any(fsroots.inside(real, r) for r in fsroots.real_roots(config.PORTAL_ROOTS))
     if not (users.path_allowed(str(real)) and (inside or (real == Path(cwd) and fsroots.inside(real, config.HOME.resolve())))):
@@ -349,25 +354,24 @@ async def _create_agent(name, cwd, command, tag, model, effort, who, task_scale=
         _recent_claude[name] = time.monotonic()
         try:
             await agentctl.hub.ensure()
-            await agy_chat.start(agentctl.hub, name, str(real), who, tag, model, effort, {"task_scale": task_scale} if task_scale else None)
+            await agy_chat.start(agentctl.hub, name, str(real), who, tag, model, effort,
+                                 {"task_scale": task_scale} if task_scale else {"helpers": mode} if mode != helpers.DEFAULT else None)
         except TmuxError:
             _recent_claude.pop(name, None)
             raise
         return
-    from . import focus_chat
-    focus = bool(tag) and focus_chat.is_focus(tag)
     try:
-        argv = ([command[0], *focus_chat.args(who, real), *identity.STREAM_FLAGS, *command[1:]] if focus
-                else identity.with_agent_identity(command, who, task_scale=task_scale))
+        argv = identity.with_agent_identity(command, who, task_scale=task_scale)
     except OSError:
         raise TmuxError(503, "Could not prepare the chat instructions; slot released")
     now = time.time()
+    argv = argv + helpers.flags(mode)
     meta = {"sid": tag or "", "owner": users.uid(), "sender": who, "login": users.login.get() or "", "started": now, "last_used": now,
-            "model": model or "", "effort": effort or "", "model_state": "launch_requested" if model else "", **({"service": "focus"} if focus else {})}
+            "model": model or "", "effort": effort or "", "model_state": "launch_requested" if model else "", "helpers": mode}
     _recent_claude[name] = time.monotonic()
     try:
         await agentctl.hub.ensure()
-        await agentctl.hub.start(name, str(real), argv, {"PORTAL_USER": users.uid(), "CLAUDE_CODE_ENTRYPOINT": "claude-vscode"}, meta)
+        await agentctl.hub.start(name, str(real), argv, {"PORTAL_USER": users.uid(), "CLAUDE_CODE_ENTRYPOINT": "claude-vscode", **helpers.env(mode)}, meta)
     except TmuxError:
         _recent_claude.pop(name, None)
         raise
@@ -376,9 +380,6 @@ async def _create_agent(name, cwd, command, tag, model, effort, who, task_scale=
 async def require_session(name: str) -> dict:
     if not NAME_ANY_RE.fullmatch(name):
         raise TmuxError(400, "bad name")
-    focus = agentctl.hub.get(name)
-    if focus is not None and focus.meta.get("service") == "focus" and users.owns_session(focus.meta.get("owner", "")):
-        return focus.item()
     items = await require_server()
     for item in items:
         if item["name"] == name:

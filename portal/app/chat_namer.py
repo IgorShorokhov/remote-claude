@@ -13,7 +13,7 @@ import unicodedata
 import uuid
 from pathlib import Path
 
-from . import config, memory_job, personal, transcript, users
+from . import commands, config, memory_job, personal, transcript, users
 from .history import TITLE_FOLDER
 
 log = logging.getLogger(__name__)
@@ -105,7 +105,7 @@ async def _on_message(sid: str, text: str, live_name: str | None) -> None:
     mark = await asyncio.to_thread(_read, sid)
     if mark is None:
         if await asyncio.to_thread(_is_first, sid):
-            mark = {"text": text[:FIRST_CHARS], "tries": 0, "done": False}
+            mark = {"text": commands.subject(text)[:FIRST_CHARS], "tries": 0, "done": False}
         else:
             mark = {"done": True}  # an older or renamed chat: decide once, never reconsider
         await asyncio.to_thread(_write, sid, mark)

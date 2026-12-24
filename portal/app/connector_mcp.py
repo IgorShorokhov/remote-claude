@@ -6,8 +6,10 @@ company's own MCP server with a fresh token. Telegram has no official MCP server
 """
 import base64
 import fcntl
+import ipaddress
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -65,11 +67,34 @@ def change_store(path, service, entry):
         os.replace(temp, path)
 
 
-def open_url(url, data=None, headers=None, timeout=120):
-    if not url.startswith("https://"):
+def check_address(url):
+    """Only https and only the open internet: an address a person typed must not reach this server or its network."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname:
         raise ValueError("only https addresses are used")
+    try:
+        found = {row[4][0] for row in socket.getaddrinfo(parts.hostname, parts.port or 443, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError):
+        raise ValueError(f"{parts.hostname} was not found") from None
+    if not all(ipaddress.ip_address(one.split("%")[0]).is_global for one in found):
+        raise ValueError(f"{parts.hostname} is an address inside a private network")
+
+
+class Redirects(urllib.request.HTTPRedirectHandler):
+    """The keys of a service go only to the address they were given for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_address(newurl)
+        after = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if after and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            after.headers = {key: value for key, value in after.headers.items() if key.lower() in ("accept", "user-agent")}
+        return after
+
+
+def open_url(url, data=None, headers=None, timeout=120):
+    check_address(url)
     request = urllib.request.Request(url, data=data, headers={"User-Agent": "remote-claude-connector", **(headers or {})})
-    return urllib.request.urlopen(request, timeout=timeout)
+    return urllib.request.build_opener(Redirects).open(request, timeout=timeout)
 
 
 def token_request(entry, fields):
@@ -96,17 +121,20 @@ def current(path, service, force=False):
     if (expired or force) and entry.get("refresh_token"):
         entry = token_request(entry, {"grant_type": "refresh_token", "refresh_token": entry["refresh_token"]})
         change_store(path, service, entry)
-    return entry["access_token"]
+    return entry.get("access_token")
 
 
 class Remote:
     def __init__(self, path, service):
-        self.path, self.service, self.url = path, service, SERVICES[service][2]
+        own = read_store(path).get(service) or {}
+        self.path, self.service, self.url = path, service, SERVICES[service][2] if service in SERVICES else own.get("url", "")
+        self.own = own.get("headers") or {}
         self.session = None
 
     def post(self, message, refresh=False):
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                   "Authorization": "Bearer " + current(self.path, self.service, refresh), "MCP-Protocol-Version": PROTOCOL}
+        token = current(self.path, self.service, refresh)
+        headers = {**self.own, **({"Authorization": "Bearer " + token} if token else {}), "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": PROTOCOL}
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         return open_url(self.url, json.dumps(message).encode(), headers)
@@ -183,8 +211,26 @@ def telegram(path, message, out):
     out({"jsonrpc": "2.0", "id": ident, "result": result})
 
 
+def run_command(entry, path, env):
+    """A server the owner starts on this machine: it takes the place of this process and gets only its own settings."""
+    home = env.get("HOME", "/")
+    kept = {k: v for k, v in env.items() if k in ("HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ", "TMPDIR") or k.startswith("LC_") or k.lower().endswith("_proxy")}
+    cache = os.path.join(os.path.dirname(path), "cache")
+    places = [os.path.join(home, "tools/node/bin"), os.path.join(home, ".local/bin"), "/usr/local/bin", "/usr/bin", "/bin"]
+    kept.update({"PATH": ":".join(places), "npm_config_cache": cache + "/npm", "UV_CACHE_DIR": cache + "/uv", "UV_TOOL_DIR": cache + "/uv-tools", "XDG_CACHE_HOME": cache})
+    command = entry["command"]
+    os.execvpe(command[0], command, {**kept, **(entry.get("env") or {})})
+
+
 def main(argv, env, source, sink):
     service, path = argv[1], env["PORTAL_CONNECTORS_FILE"]
+    own = read_store(path).get(service) or {}
+    if own.get("command"):
+        try:
+            run_command(own, path, env)
+        except OSError as error:
+            sys.exit(f"{own['command'][0]}: {error.strerror}")
+    title = SERVICES[service][0] if service in SERVICES else own.get("name", service)
 
     def out(message):
         sink.write(json.dumps(message) + "\n")
@@ -204,7 +250,7 @@ def main(argv, env, source, sink):
         except Exception as error:
             if message.get("id") is not None:
                 reason = f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else str(error) or type(error).__name__
-                out({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32000, "message": f"{SERVICES[service][0]}: {reason}"}})
+                out({"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32000, "message": f"{title}: {reason}"}})
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ using Microsoft.Win32;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.7.2")]
+
 namespace RemoteClaudeWin
 {
     internal static class JsonUtil
@@ -500,9 +502,107 @@ namespace RemoteClaudeWin
         }
     }
 
+    internal sealed class Updater
+    {
+        private readonly HttpClient _http;
+        private readonly Action<string, string> _tell;
+        private bool _busy;
+
+        public Updater(HttpClient http, Action<string, string> tell)
+        {
+            _http = http;
+            _tell = tell;
+        }
+
+        public async void Start(Uri portal, string ticket)
+        {
+            if (_busy) return;
+            _busy = true;
+            _tell("working", "");
+            string folder = Path.Combine(Path.GetTempPath(), "RemoteClaudeUpdate-" + Guid.NewGuid().ToString("N"));
+            string reason = "";
+            try
+            {
+                byte[] body = null;
+                using (HttpResponseMessage resp = await _http.GetAsync(new Uri(portal, "/ext/enter?ticket=" + Uri.EscapeDataString(ticket))))
+                {
+                    if ((int)resp.StatusCode == 200) body = await resp.Content.ReadAsByteArrayAsync();
+                }
+                if (body == null || !Encoding.ASCII.GetString(body, 0, Math.Min(body.Length, 200)).StartsWith("@echo off\r\nrem Remote Claude installer"))
+                {
+                    reason = "The new version did not download. Check the network and try again.";
+                }
+                else
+                {
+                    Directory.CreateDirectory(folder);
+                    string setup = Path.Combine(folder, "RemoteClaude-Setup.cmd");
+                    string log = Path.Combine(folder, "log.txt");
+                    File.WriteAllBytes(setup, body);
+                    reason = await Task.Run(delegate { return Install(setup, log); });
+                }
+            }
+            catch (Exception ex)
+            {
+                reason = ex.Message;
+            }
+            try { if (Directory.Exists(folder)) Directory.Delete(folder, true); } catch { }
+            _busy = false;
+            _tell("failed", reason);
+        }
+
+        // A successful setup closes this program before it ends, so coming back from here means that it did not work.
+        private static string Install(string setup, string log)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
+            psi.Arguments = "/d /c \"\"" + setup + "\" > \"" + log + "\" 2>&1\"";
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.EnvironmentVariables["RC_QUIET"] = "1";
+            using (Process proc = Process.Start(psi))
+            {
+                proc.WaitForExit();
+            }
+            string last = "The setup stopped.";
+            foreach (string line in File.ReadAllLines(log))
+            {
+                string text = line.Trim();
+                if (text.Length > 0) last = text;
+            }
+            return last.Length > 300 ? last.Substring(0, 300) : last;
+        }
+    }
+
+    internal static class Place
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Box { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out Box box);
+
+        [DllImport("user32.dll")]
+        private static extern int MapWindowPoints(IntPtr from, IntPtr to, ref Box points, int count);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        // Control.Bounds is what WinForms remembers, which may differ from where Windows really shows the control.
+        public static void Fix(Control control, Rectangle want)
+        {
+            Box box;
+            if (control == null || !control.IsHandleCreated || control.Parent == null || !GetWindowRect(control.Handle, out box)) return;
+            MapWindowPoints(IntPtr.Zero, control.Parent.Handle, ref box, 2);
+            if (Rectangle.FromLTRB(box.Left, box.Top, box.Right, box.Bottom) == want && control.Bounds == want) return;
+            SetWindowPos(control.Handle, IntPtr.Zero, want.X, want.Y, want.Width, want.Height, 0x0014);
+        }
+    }
+
     internal sealed class MainForm : Form
     {
         private const int WM_HOTKEY = 0x0312;
+        private const int WM_WINDOWPOSCHANGED = 0x0047;
+        private const int WM_ACTIVATE = 0x0006;
         private const int HOTKEY_ID = 1;
         private const uint MOD_ALT = 0x0001;
         private const uint MOD_CONTROL = 0x0002;
@@ -518,6 +618,18 @@ namespace RemoteClaudeWin
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
+
         private static readonly HttpClient Http = CreateHttpClient();
 
         private readonly string _appDir;
@@ -525,9 +637,12 @@ namespace RemoteClaudeWin
         private readonly SessionStore _session;
         private readonly PrefsStore _prefs;
         private readonly AgentManager _agent;
+        private readonly Updater _updater;
+        private readonly string _build;
         private readonly List<Uri> _portals;
         private Uri _portal;
         private WebView2 _web;
+        private Browser _browser;
         private NotifyIcon _tray;
         private ContextMenuStrip _trayMenu;
         private System.Windows.Forms.Timer _notifyTimer;
@@ -562,6 +677,8 @@ namespace RemoteClaudeWin
             _session = new SessionStore(rcDir);
             _prefs = new PrefsStore(rcDir);
             _agent = new AgentManager(_appDir, _localDataDir, _prefs);
+            _build = JsonUtil.GetString(JsonUtil.ReadFile(Path.Combine(_appDir, "app.json")), "build", "");
+            _updater = new Updater(Http, delegate(string state, string text) { SafeInvoke(delegate { TellUpdate(state, text); }); });
             _portals = LoadPortals(Path.Combine(_appDir, "app.json"));
             _portal = PickSavedPortal();
             _noticedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -598,7 +715,6 @@ namespace RemoteClaudeWin
             Controls.Add(_web);
 
             SetupTray();
-            ApplyDarkTitleBar();
 
             Load += delegate { OnLoaded(); };
             FormClosing += OnFormClosing;
@@ -650,6 +766,7 @@ namespace RemoteClaudeWin
                 {
                     DwmSetWindowAttribute(Handle, 19, ref one, sizeof(int));
                 }
+                SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
             }
             catch { }
         }
@@ -676,6 +793,33 @@ namespace RemoteClaudeWin
                 return;
             }
             base.WndProc(ref m);
+            if (m.Msg == WM_ACTIVATE && _browser != null)
+            {
+                int how = (int)(m.WParam.ToInt64() & 0xFFFF);
+                _browser.Activate(how != 0, how == 2);
+            }
+            if (m.Msg != WM_WINDOWPOSCHANGED) return;
+            if (IsIconic(Handle) || Marshal.ReadInt32(m.LParam, IntPtr.Size * 2) <= -30000) { _parked = true; return; }
+            if (!_parked) return;
+            _parked = false;
+            SafeInvoke(Straighten);
+            Forget(StraightenLater());
+        }
+
+        private bool _parked;
+
+        private async Task StraightenLater()
+        {
+            await Task.Delay(250);
+            SafeInvoke(Straighten);
+        }
+
+        // Windows keeps a minimized window at -32000. When another program restores it, WinForms can read that place halfway and leave the page 32000 pixels away, so the window looks empty.
+        private void Straighten()
+        {
+            if (IsIconic(Handle)) return;
+            Place.Fix(_web, ClientRectangle);
+            if (_browser != null) _browser.Straighten();
         }
 
         private List<Uri> LoadPortals(string appJsonPath)
@@ -738,21 +882,32 @@ namespace RemoteClaudeWin
         {
             try
             {
+                string emulated = Path.Combine(_appDir, "win-x64");
+                if (Environment.GetEnvironmentVariable("PROCESSOR_ARCHITECTURE") == "AMD64" && File.Exists(Path.Combine(emulated, "WebView2Loader.dll")))
+                {
+                    CoreWebView2Environment.SetLoaderDllFolderPath(emulated);
+                }
                 string wvData = Path.Combine(_localDataDir, "RemoteClaude", "WebView2");
                 CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, wvData, null);
                 await _web.EnsureCoreWebView2Async(env);
                 _webReady = true;
 
                 CoreWebView2Settings settings = _web.CoreWebView2.Settings;
-                settings.UserAgent = settings.UserAgent + " RemoteClaudeWin";
+                settings.UserAgent = settings.UserAgent + " RemoteClaudeWin/" + (_build.Length > 0 ? _build : "local");
+                settings.IsSwipeNavigationEnabled = false;
+                settings.IsPinchZoomEnabled = true;
                 settings.AreDefaultContextMenusEnabled = true;
 
                 _web.CoreWebView2.NavigationStarting += OnNavigationStarting;
+                _web.CoreWebView2.WebMessageReceived += OnWebMessage;
                 _web.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
                 _web.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
                 _web.CoreWebView2.PermissionRequested += OnPermissionRequested;
                 _web.CoreWebView2.DownloadStarting += OnDownloadStarting;
                 _web.CoreWebView2.ContainsFullScreenElementChanged += OnFullScreenChanged;
+                await _web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("if (window === top) window.portalBrowser = 1");
+                _browser = new Browser(this, _web, env, delegate { return _portal; }, settings.UserAgent, Path.Combine(_localDataDir, "RemoteClaude"), OnDownloadStarting);
+                ShowStatusPage("Remote Claude", "Connecting to the portal...", "");
             }
             catch (Exception ex)
             {
@@ -778,6 +933,28 @@ namespace RemoteClaudeWin
             _agent.Start();
             await ChoosePortalAsync();
             await EnterAsync();
+        }
+
+        private void OnWebMessage(object sender, CoreWebView2WebMessageReceivedEventArgs e)
+        {
+            Uri source;
+            if (!Uri.TryCreate(e.Source, UriKind.Absolute, out source)) return;
+            if (source.Scheme != _portal.Scheme || !string.Equals(source.Host, _portal.Host, StringComparison.OrdinalIgnoreCase)) return;
+            Dictionary<string, object> body = JsonUtil.Parse(e.WebMessageAsJson);
+            if (JsonUtil.GetString(body, "do", "") == "browser" && _browser != null) { _browser.Take(body); return; }
+            if (JsonUtil.GetString(body, "do", "") != "update") return;
+            string ticket = JsonUtil.GetString(body, "ticket", "");
+            if (ticket.Length > 0) _updater.Start(_portal, ticket);
+        }
+
+        private void TellUpdate(string state, string text)
+        {
+            if (!_webReady || !OnPortal) return;
+            Dictionary<string, object> detail = new Dictionary<string, object>();
+            detail["state"] = state;
+            detail["text"] = text;
+            string json = new JavaScriptSerializer().Serialize(detail);
+            Forget(_web.CoreWebView2.ExecuteScriptAsync("window.dispatchEvent(new CustomEvent('portal-app-update', {detail: " + json + "}))"));
         }
 
         private void SetupTray()
@@ -840,6 +1017,14 @@ namespace RemoteClaudeWin
             loginItem.Checked = IsLoginAutostartOn();
             loginItem.Click += delegate { ToggleLoginAutostart(); };
             _trayMenu.Items.Add(loginItem);
+
+            ToolStripMenuItem updateItem = new ToolStripMenuItem("Check for updates...");
+            updateItem.Click += delegate
+            {
+                ShowWindow();
+                if (_webReady && OnPortal) Forget(_web.CoreWebView2.ExecuteScriptAsync("window.dispatchEvent(new Event('portal-app-check'))"));
+            };
+            _trayMenu.Items.Add(updateItem);
 
             ToolStripMenuItem reloadItem = new ToolStripMenuItem("Reload");
             reloadItem.Click += delegate { ReloadPortal(); };
@@ -1159,6 +1344,7 @@ namespace RemoteClaudeWin
             if (_webReady)
             {
                 try { _web.CoreWebView2.CookieManager.DeleteAllCookies(); } catch { }
+                if (_browser != null) _browser.Clear();
                 await EnterAsync();
             }
         }
@@ -1281,6 +1467,7 @@ namespace RemoteClaudeWin
                 }
                 return;
             }
+            if (OnPortal && _browser != null) WarmBrowserAsync();
             if (OnPortal && _web.Source != null &&
                 !_web.Source.AbsolutePath.StartsWith("/oauth2/", StringComparison.Ordinal) &&
                 !_web.Source.AbsolutePath.StartsWith("/ext/", StringComparison.Ordinal) &&
@@ -1292,6 +1479,12 @@ namespace RemoteClaudeWin
                 _prefs.Save();
                 BeginInvoke((Action)delegate { ToggleAgent(); });
             }
+        }
+
+        private async void WarmBrowserAsync()
+        {
+            await Task.Delay(3000);
+            if (!_quitting && OnPortal) _browser.Warm();
         }
 
         private void OnNewWindowRequested(object sender, CoreWebView2NewWindowRequestedEventArgs e)
@@ -1374,29 +1567,10 @@ namespace RemoteClaudeWin
 
     internal static class Program
     {
-        [DllImport("user32.dll")]
-        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-
-        [DllImport("user32.dll")]
-        private static extern bool SetProcessDPIAware();
-
-        private static void EnableDpi()
-        {
-            try
-            {
-                if (!SetProcessDpiAwarenessContext((IntPtr)(-4))) SetProcessDPIAware();
-            }
-            catch
-            {
-                try { SetProcessDPIAware(); } catch { }
-            }
-        }
-
         [STAThread]
         private static void Main()
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-            EnableDpi();
 
             bool created;
             using (Mutex mutex = new Mutex(true, @"Local\RemoteClaudeWinApp", out created))

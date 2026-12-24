@@ -42,7 +42,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-VERSION = "0.3.8"
+VERSION = "0.3.11"
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WIN = sys.platform == "win32"
 MAC = sys.platform == "darwin"
@@ -50,6 +50,9 @@ CHUNK = 12000  # characters per reply piece: the portal refuses WebSocket messag
 MAX_MESSAGE = 64 * 1024 * 1024
 PING_EVERY = 20.0
 DEAD_AFTER = 50.0
+SLEPT = 25.0  # the clock went this much further than the running time: the computer was asleep
+RETRY_MAX = 15.0
+SEND_BUFFER = 256 * 1024
 MAX_ACTIVE = 12
 HEAD = 100_000
 TAIL = 100_000
@@ -76,6 +79,11 @@ def data_dir() -> Path:
     if MAC:
         return Path.home() / "Library" / "Application Support" / "ClaudePortal"
     return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "claude-portal"
+
+
+def hosted() -> bool:
+    """Started by the Remote Claude app: the app owns the autostart, the permissions and the life of this process."""
+    return os.environ.get("REMOTE_CLAUDE_HOSTED") == "1"
 
 
 def private_dir() -> Path:
@@ -151,9 +159,12 @@ class WebSocket:
         secure = parts.scheme == "wss"
         raw = socket.create_connection((parts.hostname, parts.port or (443 if secure else 80)), timeout)
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER)  # a pong must not wait behind megabytes queued in the system
         self.buffer = bytearray()
         self.send_lock = threading.Lock()
+        self.urgent = 0  # short messages (pong, ping) that wait for a turn; the pieces of a large answer let them pass
         self.closed = False
+        self.idle = lambda: None  # called at least once a second while a message arrives; may raise Closed to give it up
         try:
             self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=parts.hostname) if secure else raw
             self._handshake(parts, timeout)
@@ -187,6 +198,13 @@ class WebSocket:
                 if not select.select([self.sock], [], [], wait)[0] and not (hasattr(self.sock, "pending") and self.sock.pending()):
                     return False
                 wait = None
+            quiet = time.monotonic()
+            while True:
+                self.idle()
+                if (hasattr(self.sock, "pending") and self.sock.pending()) or select.select([self.sock], [], [], 1.0)[0]:
+                    break
+                if time.monotonic() - quiet > 30:
+                    raise Closed("The connection stalled in the middle of a message.")
             self.sock.settimeout(30.0)
             try:
                 chunk = self.sock.recv(1 << 16)
@@ -238,7 +256,7 @@ class WebSocket:
                 self.closed = True
                 raise Closed("The portal closed the connection.")
             if opcode == 0x9:
-                self._send(0xA, payload)
+                self.first(0xA, payload)
                 continue
             if opcode == 0xA:
                 continue
@@ -269,6 +287,21 @@ class WebSocket:
         with self.send_lock:
             self.sock.settimeout(30.0)
             self.sock.sendall(bytes(header) + mask + body)
+
+    def first(self, opcode: int, payload: bytes) -> None:
+        """Only the thread that reads the connection calls this, so the counter needs no lock of its own."""
+        self.urgent += 1
+        try:
+            self._send(opcode, payload)
+        finally:
+            self.urgent -= 1
+
+    def let_pass(self) -> None:
+        while self.urgent:
+            time.sleep(0.002)
+
+    def ping(self) -> None:
+        self.first(0x1, b'{"type":"ping"}')
 
     def send_json(self, value: dict) -> None:
         self._send(0x1, json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -576,7 +609,7 @@ def tool_info(args: dict) -> dict:
 
 # ---------------------------------------------------------------- preferences (the switches of the settings window)
 
-PREF_DEFAULTS = {"screen": True, "shell": True, "update": True}
+PREF_DEFAULTS = {"screen": True, "shell": True, "update": True, "awake": True}
 PREF_LOCK = threading.Lock()
 
 
@@ -1209,6 +1242,7 @@ class MacDesktop(Desktop):
         self.q = None
         self.flags = 0
         self.position = None
+        self.asked = float("-inf")
 
     def api(self):
         if self.q:
@@ -1259,11 +1293,13 @@ class MacDesktop(Desktop):
             q = self.api()
         except OSError as error:
             return f"macOS frameworks could not be loaded: {error}"
-        missing = []
-        if not self.screen_access():
-            missing.append("“Screen Recording”")
-        if not q["ax"].AXIsProcessTrusted():
-            missing.append("“Accessibility”")
+        screen, control = self.screen_access(), q["ax"].AXIsProcessTrusted()
+        if hosted() and not (screen and control):
+            screen, control = self.fresh_access(screen, control)
+        missing = ([] if screen else ["“Screen Recording”"]) + ([] if control else ["“Accessibility”"])
+        if missing and hosted():
+            return ("macOS needs the user's permission for Remote Claude: " + " and ".join(missing) + ". The app shows a window that asks for it; "
+                    "the user can also open it from the Remote Claude icon in the menu bar → Permissions.")
         if missing:
             # macOS checks the real interpreter file, not the python3 stub or Python.app (owner's Mac, 17 Nov 2026: only this path worked).
             real = os.path.realpath(sys.executable)
@@ -1272,8 +1308,25 @@ class MacDesktop(Desktop):
                     "The settings window of Claude Portal has a button that opens these pages.")
         return None
 
+    def fresh_access(self, screen: bool, control: bool) -> tuple:
+        """macOS keeps the first answer about the screen for the life of a process, so a new one asks again."""
+        try:
+            found = json.loads(subprocess.run([str(elements_helper()), "--access"], capture_output=True, timeout=10).stdout)
+            return bool(found["screen"]), bool(found["control"])
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            return screen, control
+
+    def ask_in_app(self) -> None:
+        """The app has its own window for permissions; Claude's attempts open it at most once in ten minutes."""
+        if time.monotonic() - self.asked > 600:
+            self.asked = time.monotonic()
+            subprocess.run(["open", "remoteclaude://permissions"], capture_output=True)
+
     def request(self) -> None:
         """Ask macOS for both permissions (it shows its own prompts) and open the right page of System Settings."""
+        if hosted():
+            self.asked = float("-inf")
+            return self.ask_in_app()
         q = self.api()
         c = q["c"]
         try:
@@ -1416,6 +1469,8 @@ def need_screen() -> Desktop:
         raise ToolError("Screen control is switched off on this computer. Its owner can switch it on in the Claude Portal settings.")
     problem = screen_problem()
     if problem:
+        if MAC and hosted():
+            desktop().ask_in_app()
         raise ToolError(problem)
     return desktop()
 
@@ -1667,6 +1722,7 @@ def send_result(ws: WebSocket, cid: str, ok: bool, payload) -> None:
         return
     pieces = [whole[i:i + CHUNK] for i in range(0, len(whole), CHUNK)]
     for number_, piece in enumerate(pieces):
+        ws.let_pass()
         ws.send_json({"type": "res_part", "id": cid, "i": number_, "n": len(pieces), "data": piece})
 
 
@@ -1718,8 +1774,25 @@ def session(portal: str, token: str, stop: threading.Event) -> str:
         log(f"connected to {portal} as {greeting.get('label')}")
         set_status("connected", portal)
         last_state, last_ping, last_seen, last_check = None, time.monotonic(), time.monotonic(), time.monotonic()
+        clocks = time.time() - time.monotonic()
+
+        # A large message over a slow network takes minutes: meanwhile the portal still hears from this computer, and a stop is still obeyed.
+        def idle():
+            nonlocal last_ping
+            if stop.is_set():
+                raise Closed("The agent is stopping.")
+            if time.monotonic() - last_ping >= PING_EVERY:
+                last_ping = time.monotonic()
+                ws.ping()
+
+        ws.idle = idle
         while not stop.is_set():
             now = time.monotonic()
+            drift = time.time() - now - clocks
+            if drift > SLEPT:
+                raise Closed("The computer was asleep.")
+            if drift < -1:
+                clocks += drift
             if now - last_check >= 5:
                 last_check = now
                 current = read_config().get("token")
@@ -1732,7 +1805,7 @@ def session(portal: str, token: str, stop: threading.Event) -> str:
                 ws.send_json({"type": "state", "state": state})
                 last_state = state
             if now - last_ping >= PING_EVERY:
-                ws.send_json({"type": "ping"})
+                ws.ping()
                 last_ping = now
             if now - last_seen > DEAD_AFTER:
                 raise Closed("The portal stopped answering.")
@@ -1809,6 +1882,31 @@ def install_update(message: dict) -> bool:
     return True
 
 
+def keep_awake(stop: threading.Event) -> None:
+    """A Mac on its charger does not fall asleep by itself while Claude may work on it; the screen still goes dark. On battery nothing changes (caffeinate -s)."""
+    def run():
+        held = None
+        while not stop.is_set():
+            wanted = prefs()["awake"] and not paused()
+            if held is not None and held.poll() is not None:
+                held = None
+            if wanted and held is None:
+                try:
+                    held = subprocess.Popen(["/usr/bin/caffeinate", "-s", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError as error:
+                    log(f"cannot keep the computer awake: {error}")
+                    return
+            elif not wanted and held is not None:
+                held.terminate()
+                held.wait()
+                held = None
+            stop.wait(5)
+        if held is not None:
+            held.terminate()
+
+    threading.Thread(target=run, name="awake", daemon=True).start()
+
+
 def restart_updated(stop: threading.Event, lock) -> None:
     """Starts the new file in place of this process. On Windows the tray icon is removed first, then a new process takes the lock."""
     here = str(Path(__file__).resolve())
@@ -1819,6 +1917,27 @@ def restart_updated(stop: threading.Event, lock) -> None:
     time.sleep(1.5)
     lock.close()
     subprocess.Popen([sys.executable, here, "run", "--wait-lock"], creationflags=0x00000008 | 0x08000000, close_fds=True)
+
+
+def leave(stop: threading.Event) -> None:
+    """Stops the agent, and ends the process anyway when something holds it: the next agent waits for its lock."""
+    stop.set()
+    timer = threading.Timer(5, os._exit, (0,))
+    timer.daemon = True
+    timer.start()
+
+
+def watch_parent(stop: threading.Event) -> None:
+    """On a Mac the app may crash or be killed without stopping its agent; an agent left alone would keep the lock and its old permissions."""
+    parent = os.getppid()
+
+    def run():
+        while not stop.wait(2):
+            if os.getppid() != parent:
+                log("the app is gone: the agent stops")
+                leave(stop)
+
+    threading.Thread(target=run, name="parent", daemon=True).start()
 
 
 def cmd_run(args) -> int:
@@ -1833,12 +1952,16 @@ def cmd_run(args) -> int:
     stop = threading.Event()
     for name in ("SIGTERM", "SIGINT"):
         if hasattr(signal, name):
-            signal.signal(getattr(signal, name), lambda *_: stop.set())
+            signal.signal(getattr(signal, name), lambda *_: leave(stop))
+    if hosted() and not WIN:
+        watch_parent(stop)
     dpi_aware()
     try:
         start_panel()
     except OSError as error:
         log(f"settings window unavailable: {error}")
+    if MAC:
+        keep_awake(stop)
     start_tray(stop)
     delay, turn = 1.0, 0
     log(f"agent {VERSION} started")
@@ -1855,6 +1978,9 @@ def cmd_run(args) -> int:
             log("settings removed: the agent stops")
             break
         if why == "update":
+            if MAC:
+                stop.set()  # lets go of caffeinate; the new process starts its own
+                time.sleep(0.2)
             restart_updated(stop, lock)
             return 0
         if why == "reload":
@@ -1873,7 +1999,7 @@ def cmd_run(args) -> int:
         steady = time.monotonic() - began > 60
         if not steady:
             turn += 1
-        delay = 1.0 if steady or turn % len(known) else min(delay * 2, 60.0)
+        delay = 1.0 if steady or turn % len(known) else min(delay * 2, RETRY_MAX)
         set_status("offline", "reconnecting")
         stop.wait(delay + random.random())
     set_status("stopped")
@@ -1901,6 +2027,8 @@ def autostart_on() -> bool:
 
 
 def set_autostart(on: bool) -> None:
+    if MAC and hosted():
+        raise ToolError("Remote Claude starts this agent itself. Use Open at Login in its menu.")
     if WIN:
         import winreg
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
@@ -1934,7 +2062,7 @@ def panel_state() -> dict:
         status = {}
     return {"version": VERSION, "portal": config.get("portal", ""), "email": config.get("email", ""), "label": config.get("label", ""),
             "paired": bool(config.get("token")), "status": status.get("state", "stopped"), "detail": status.get("detail", ""),
-            "paused": paused(), "prefs": prefs(), "autostart": autostart_on(), "screen_problem": screen_problem(), "can_grant": MAC,
+            "paused": paused(), "prefs": prefs(), "autostart": autostart_on(), "own_autostart": not (MAC and hosted()), "screen_problem": screen_problem(), "can_grant": MAC,
             "acting": time.monotonic() - LAST_ACTION[0] < 5, "system": platform.system(), "log": log_tail()}
 
 
@@ -1949,7 +2077,7 @@ h1{font-size:22px;margin:0;font-weight:600}h2{font-size:15px;margin:0 0 4px;font
 .status{display:flex;align-items:center;gap:12px}.dot{width:12px;height:12px;border-radius:50%;background:var(--muted);flex:none}
 .dot.ok{background:var(--ok)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}.dot.act{background:#3b82f6}
 .muted{color:var(--muted);font-size:13px}.row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid var(--line)}
-.row:first-of-type{border-top:0}.row p{margin:2px 0 0;color:var(--muted);font-size:13px}
+.row[hidden]{display:none}.row:first-of-type{border-top:0}.row p{margin:2px 0 0;color:var(--muted);font-size:13px}
 .switch{position:relative;width:48px;height:28px;flex:none}.switch input{opacity:0;width:0;height:0}
 .slider{position:absolute;inset:0;background:var(--line);border-radius:28px;transition:.2s;cursor:pointer}
 .slider:before{content:"";position:absolute;width:22px;height:22px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.2s;box-shadow:0 1px 3px #0003}
@@ -1971,7 +2099,9 @@ ol{margin:0;padding-left:0;list-style:none;max-height:260px;overflow:auto;font:1
 <div class="banner" id="screen-problem" hidden><span id="screen-problem-text"></span> <button class="link" id="grant" type="button" hidden style="color:inherit">Открыть разрешения macOS</button></div>
 <div class="row"><div><h2>Команды и файлы</h2><p>Запуск команд, чтение, создание и изменение файлов с правами вашего пользователя.</p></div>
 <label class="switch"><input type="checkbox" id="shell"><span class="slider"></span></label></div>
-<div class="row"><div><h2>Запускать при входе в систему</h2><p>Иначе Claude будет доступен, только пока вы сами не запустите приложение.</p></div>
+<div class="row" id="awake-row"><div><h2>Не засыпать на зарядке</h2><p>Пока Mac подключён к питанию, он остаётся на связи и без вас. Экран гаснет как обычно. Закрытая крышка всё равно усыпляет.</p></div>
+<label class="switch"><input type="checkbox" id="awake"><span class="slider"></span></label></div>
+<div class="row" id="autostart-row"><div><h2>Запускать при входе в систему</h2><p>Иначе Claude будет доступен, только пока вы сами не запустите приложение.</p></div>
 <label class="switch"><input type="checkbox" id="autostart"><span class="slider"></span></label></div>
 <div class="row"><div><h2>Обновляться автоматически</h2><p>Новая версия приходит с портала при подключении; файл проверяется по контрольной сумме, старый сохраняется рядом (.bak).</p></div>
 <label class="switch"><input type="checkbox" id="update"><span class="slider"></span></label></div>
@@ -1989,14 +2119,14 @@ function draw(s){
  q("dot").className="dot "+(s.acting?"act":s.status!=="connected"?"bad":s.paused?"warn":"ok");
  q("state").textContent=(s.paused&&s.status==="connected"?"На паузе: Claude здесь ничего не делает":state);
  q("acting").hidden=!s.acting;
- q("work").checked=on;q("screen").checked=s.prefs.screen;q("shell").checked=s.prefs.shell;q("autostart").checked=s.autostart;q("update").checked=s.prefs.update;
+ q("work").checked=on;q("screen").checked=s.prefs.screen;q("shell").checked=s.prefs.shell;q("autostart").checked=s.autostart;q("autostart-row").hidden=!s.own_autostart;q("update").checked=s.prefs.update;q("awake").checked=s.prefs.awake;q("awake-row").hidden=!s.can_grant;
  q("screen-problem").hidden=!s.screen_problem;q("screen-problem-text").textContent=s.screen_problem||"";q("grant").hidden=!(s.can_grant&&s.screen_problem);
  q("stop").textContent=on?"Стоп: запретить Claude всё на этом компьютере":"Разрешить Claude снова работать здесь";q("stop").className="stop"+(on?"":" go");
  q("who").textContent=(s.email?"Аккаунт: "+s.email+" · ":"")+(s.label?"Компьютер: "+s.label+" · ":"")+"Версия "+s.version;
  var log=q("log");log.textContent="";s.log.forEach(function(l){var li=document.createElement("li");li.textContent=l;log.appendChild(li)});
 }
 function refresh(){if(busy)return;fetch("/api/state").then(function(r){return r.json()}).then(draw).catch(function(){q("state").textContent="Приложение закрыто";q("dot").className="dot bad"})}
-["work","screen","shell","autostart","update"].forEach(function(id){q(id).addEventListener("change",function(){busy=true;post("/api/set",{name:id,value:q(id).checked}).catch(function(e){alert("Не получилось: "+e.message)}).then(function(){busy=false;refresh()})})});
+["work","screen","shell","autostart","update","awake"].forEach(function(id){q(id).addEventListener("change",function(){busy=true;post("/api/set",{name:id,value:q(id).checked}).catch(function(e){alert("Не получилось: "+e.message)}).then(function(){busy=false;refresh()})})});
 q("stop").addEventListener("click",function(){post("/api/set",{name:"work",value:q("stop").className.indexOf("go")>=0})});
 q("grant").addEventListener("click",function(){post("/api/permissions")});
 q("forget").addEventListener("click",function(){if(confirm("Отключить этот компьютер? Claude больше не сможет здесь работать, пока вы не установите приложение снова."))post("/api/forget").then(function(){q("state").textContent="Отключено. Окно можно закрыть."})});
@@ -2121,6 +2251,8 @@ MAC_JOB = "app.claude-portal.agent"
 def start_agent() -> None:
     """On a Mac the agent must run as the launchd job, not as a child of Terminal: macOS ties the screen permissions to the program that
     started it, and a copy started from Terminal borrows Terminal's, which are gone after a reboot (owner's Mac, 17 Nov 2026)."""
+    if MAC and hosted():
+        return  # the app itself starts its agent again within seconds
     if MAC and (Path.home() / "Library" / "LaunchAgents" / f"{MAC_JOB}.plist").exists():
         subprocess.run(["launchctl", "kickstart", f"gui/{os.getuid()}/{MAC_JOB}"], capture_output=True, timeout=30)
         return
@@ -2382,7 +2514,7 @@ def start_tray(stop: threading.Event) -> None:
     if not WIN:
         start_watcher(stop)
         return
-    if os.environ.get("REMOTE_CLAUDE_HOSTED") == "1":
+    if hosted():
         return
 
     def run():

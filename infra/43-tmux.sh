@@ -31,13 +31,19 @@ set -g default-terminal "tmux-256color"
 $(if [ -n "${HTTPS_PROXY:-}" ]; then for k in HTTPS_PROXY HTTP_PROXY https_proxy http_proxy NO_PROXY no_proxy; do printf 'set-environment -g %s "%s"\n' "$k" "${!k}"; done; fi)
 EOT
 
+put /etc/tmpfiles.d/agent-tmux-dir.conf 644 root <<EOT
+d /tmp/tmux-$(id -u claude) 0700 claude claude -
+EOT
+systemd-tmpfiles --create /etc/tmpfiles.d/agent-tmux-dir.conf
+
 put /etc/systemd/system/agent-code.slice 644 root <<'EOT'
 [Unit]
 Description=Сессии Claude Code
 
 [Slice]
-MemoryHigh=2G
-MemoryMax=2.5G
+MemoryHigh=4.5G
+MemoryMax=5G
+MemorySwapMax=512M
 EOT
 
 put /etc/systemd/system/agent-tmux.service 644 root <<'EOT'

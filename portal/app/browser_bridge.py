@@ -2,7 +2,8 @@
 
 Three parts meet here:
 1. a device keeps one WebSocket open to /ext/bridge and runs the commands it receives: the Chrome extension (browser-extension/, kind "browser")
-   or the computer agent (pc-agent/, kind "pc": shell and files);
+   or the computer agent (pc-agent/, kind "pc": shell and files); the browser inside the Mac and Windows apps joins through the portal page
+   that is open in the app (/api/devices/browser, signed in by the portal session like every other request of that page);
 2. this module keeps the list of connected devices (the hub) and matches each command to its answer;
 3. browser_mcp.py and pc_mcp.py, started by Claude Code on this server, send commands over a private Unix socket.
 
@@ -39,6 +40,8 @@ TOOLS = BROWSER_TOOLS | PC_TOOLS
 KINDS = ("browser", "pc")
 NO_DEVICE = {
     "browser": "No browser is connected. Open Chrome with the Claude Browser extension and make sure it is signed in.",
+    "app": "The browser of the Remote Claude app is not connected: the app is closed or older than this feature. Use in=\"chrome\" or ask the user to open the app.",
+    "chrome": "Chrome is not connected. Open Chrome with the Claude Browser extension, or use in=\"app\".",
     "pc": "No computer is connected. Install the Claude agent on it (Computers tab of the portal) and make sure it is online.",
 }
 HELLO_TIMEOUT = 10
@@ -47,9 +50,12 @@ IDLE_TIMEOUT = 75
 MAX_DEVICES = 6  # per account
 MAX_TOTAL = 200
 STATE_KEYS = ("enabled", "scope", "tabs", "controlled", "paused", "screen", "shell", "update")
+APP_ID = re.compile(r"[0-9a-z]{8,32}")
+PLACES = ("app", "chrome")
 MAX_PARTS = 2000  # a reply arrives in pieces: the server limits one WebSocket message to 64 KB
 MAX_REPLY = 24 * 1024 * 1024
 CALL_TIMEOUT = 60
+LONGEST_CALL = 940.0  # pc_run lets a command work for 900 seconds
 LOCAL_LIMIT = 48 * 1024 * 1024
 DEFAULT_SOCKET = "/run/agent-portal/browser.sock"
 AGENT_FILE = Path(__file__).with_name("pc_agent") / "portal_agent.py"
@@ -106,6 +112,10 @@ class Device:
         self.parts: dict[str, dict] = {}
         self.lock = asyncio.Lock()
 
+    @property
+    def place(self) -> str:
+        return "app" if self.info.get("app") else "chrome"
+
     async def send(self, message: dict) -> None:
         async with self.lock:
             await self.ws.send_json(message)
@@ -113,7 +123,7 @@ class Device:
     def public(self) -> dict:
         return {"id": self.tid, "kind": self.kind, "label": self.label, "connected_at": self.connected, "seen_at": self.seen,
                 "version": self.info.get("version"), "os": self.info.get("os"), "host": self.info.get("host"),
-                "screen_control": bool(self.info.get("screen")), "state": self.state}
+                **({"place": self.place} if self.kind == "browser" else {}), "screen_control": bool(self.info.get("screen")), "state": self.state}
 
     def fail_all(self, error: BridgeError) -> None:
         for future in list(self.pending.values()):
@@ -130,10 +140,16 @@ class Hub:
     def mine(self, uid: str, kind: str | None = None) -> list[Device]:
         return [d for d in self.devices.values() if d.uid == uid and (kind is None or d.kind == kind)]
 
-    def pick(self, uid: str, kind: str, wanted: str | None = None) -> Device:
+    def pick(self, uid: str, kind: str, wanted: str | None = None, place: str | None = None, strict: bool = True) -> Device:
         found = self.mine(uid, kind)
         if not found:
             raise BridgeError("no_device", NO_DEVICE[kind])
+        if kind == "browser" and not wanted:
+            # The browser built into the app comes first; Chrome is for the times it is asked for, or when the app is not running.
+            there = [d for d in found if d.place == (place or "app")]
+            if place and strict and not there:
+                raise BridgeError("no_device", NO_DEVICE[place])
+            found = there or found
         if wanted:
             for device in found:
                 if wanted in (device.tid, device.label):
@@ -150,10 +166,13 @@ class Hub:
             self.drop(device)
             keep(asyncio.ensure_future(_close(device.ws, 1008)))
 
-    async def call(self, tool: str, args: dict | None = None, timeout: float = CALL_TIMEOUT, device: str | None = None, uid: str | None = None):
+    async def call(self, tool: str, args: dict | None = None, timeout: float = CALL_TIMEOUT, device: str | None = None, uid: str | None = None,
+                   place: str | None = None, strict: bool = True, used: dict | None = None):
         if tool not in TOOLS:
             raise BridgeError("bad_tool", f"Unknown device tool {tool!r}.")
-        target = self.pick(uid or users.primary_id(), kind_of(tool), device)
+        target = self.pick(uid or users.primary_id(), kind_of(tool), device, place, strict)
+        if used is not None and target.kind == "browser":
+            used["place"] = target.place
         cid = secrets.token_hex(6)
         future = asyncio.get_running_loop().create_future()
         target.pending[cid] = future
@@ -230,6 +249,31 @@ async def serve_extension(ws: WebSocket, hub: Hub, roles, accounts=None) -> None
     device = Device(ws, tid, row["email"], uid, kind, label,
                     {"version": str(info.get("version", ""))[:20], "os": str(info.get("os", ""))[:40], "host": str(info.get("host", ""))[:60],
                      "screen": info.get("screen") is True})
+    await serve(device, hub, lambda: ext.tokens.row(tid) is not None and roles.role_for(device.email) in ("admin", "user"))
+
+
+async def serve_app(ws: WebSocket, hub: Hub, roles) -> None:
+    """The browser inside the Mac or Windows app: the portal page in the app carries the commands, so the portal session is its sign-in."""
+    await ws.accept()
+    person = ws.scope["portal"]
+    try:
+        hello = await asyncio.wait_for(ws.receive_json(), HELLO_TIMEOUT)
+    except (asyncio.TimeoutError, WebSocketDisconnect, ValueError, RuntimeError):
+        return await _close(ws, 1008)
+    own = hello.get("id") if isinstance(hello, dict) and hello.get("type") == "hello" else None
+    uid, email = person["user"], person["email"]
+    if not isinstance(own, str) or not APP_ID.fullmatch(own) or roles is None or roles.role_for(email) not in ("admin", "user"):
+        return await _close(ws, 1008)
+    tid = f"app-{uid}-{own}"
+    if tid not in hub.devices and (len(hub.devices) >= MAX_TOTAL or len(hub.mine(uid)) >= MAX_DEVICES):
+        return await _close(ws, 1013)
+    system = "Windows" if hello.get("os") == "windows" else "Mac"
+    device = Device(ws, tid, email, uid, "browser", f"Remote Claude app on {system}", {"version": str(hello.get("version") or "")[:20], "os": system, "app": True})
+    await serve(device, hub, lambda: roles.role_for(email) in ("admin", "user"))
+
+
+async def serve(device: Device, hub: Hub, allowed) -> None:
+    ws, tid, kind = device.ws, device.tid, device.kind
     hub.add(device)
     try:
         await device.send({"type": "hello_ok", "id": tid, "kind": kind, "label": device.label, "email": device.email,
@@ -249,8 +293,10 @@ async def serve_extension(ws: WebSocket, hub: Hub, roles, accounts=None) -> None
                 continue
             device.seen = time.time()
             if kind == "ping":
-                if ext.tokens.row(tid) is None or roles.role_for(device.email) not in ("admin", "user"):
-                    await refuse("auth")
+                if not allowed():
+                    with contextlib.suppress(Exception):
+                        await ws.send_json({"type": "error", "code": "auth"})
+                    await _close(ws, 1008)
                     break
                 await device.send({"type": "pong"})
             elif kind == "state" and isinstance(message.get("state"), dict):
@@ -306,6 +352,7 @@ async def handle_local(hub: Hub, reader: asyncio.StreamReader, writer: asyncio.S
 
     async def run(request: dict) -> None:
         rid = request.get("id")
+        used: dict = {}
         try:
             op = request.get("op")
             # A chat's MCP server names its account in PORTAL_DEVICE_USER. Chats started before this variable existed carry none: they are the
@@ -317,21 +364,20 @@ async def handle_local(hub: Hub, reader: asyncio.StreamReader, writer: asyncio.S
                 kind = request.get("kind") if request.get("kind") in KINDS else None
                 await reply({"id": rid, "ok": True, "result": {"devices": hub.status(uid, kind)}})
             elif op == "call":
-                timeout = min(float(request.get("timeout") or CALL_TIMEOUT), 120.0)
-                result = await hub.call(str(request.get("tool")), request.get("args") if isinstance(request.get("args"), dict) else {},
-                                        timeout, request.get("device"), uid)
-                await reply({"id": rid, "ok": True, "result": result})
-            elif op == "focus":
-                from . import discipline
-                owner = request.get("state_uid")
-                owner = owner if isinstance(owner, str) and users.ID_RE.fullmatch(owner) else uid
+                args = request.get("args") if isinstance(request.get("args"), dict) else {}
+                place, strict = request.get("place") if request.get("place") in PLACES else None, request.get("strict") is not False
+                if type(args.get("tabId")) is int:  # tabs of the app count down from -1, tabs of Chrome are positive
+                    place, strict = "app" if args["tabId"] < 0 else "chrome", True
+                timeout = min(float(request.get("timeout") or CALL_TIMEOUT), LONGEST_CALL)
+                result = await hub.call(str(request.get("tool")), args, timeout, request.get("device"), uid, place, strict, used)
+                await reply({"id": rid, "ok": True, "result": result, **used})
+            elif op == "approvals":
+                from . import approvals
                 try:
-                    result = await asyncio.to_thread(discipline.agent_op, owner, str(request.get("tool")),
-                                                     request.get("args") if isinstance(request.get("args"), dict) else {})
-                except ValueError as e:
-                    await reply({"id": rid, "ok": False, "code": "bad_request", "error": str(e)})
-                else:
-                    await reply({"id": rid, "ok": True, "result": result})
+                    text = await approvals.from_chat(uid, str(request.get("tool")), request["args"] if isinstance(request.get("args"), dict) else {}, str(request.get("cwd") or ""))
+                    await reply({"id": rid, "ok": True, "result": text})
+                except approvals.No as error:
+                    await reply({"id": rid, "ok": False, "code": "refused", "error": str(error)})
             else:
                 await reply({"id": rid, "ok": False, "code": "bad_op", "error": "Unknown operation."})
         except BridgeError as e:
@@ -414,6 +460,10 @@ def build_router() -> APIRouter:
     @r.websocket("/ext/bridge")
     async def bridge(ws: WebSocket):
         await serve_extension(ws, ws.app.state.browser, getattr(ws.app.state, "roles", None), getattr(ws.app.state, "users", None))
+
+    @r.websocket("/api/devices/browser")
+    async def app_browser(ws: WebSocket):
+        await serve_app(ws, ws.app.state.browser, getattr(ws.app.state, "roles", None))
 
     @r.get("/api/browser/status")
     async def status(request: Request):

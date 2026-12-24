@@ -1,12 +1,21 @@
+import hashlib
 import json
+import mmap
 import os
 import re
 import stat
+from datetime import datetime
 from pathlib import Path
 
-from .history import UUID_RE, prompt, submission
+from . import agy_words
+from .history import UUID_RE, prompt, round_of, submission, visible
 
 MAX_READ = 1 << 20
+# A device keeps the parsed history of its chats. The stamp of a place in the file proves that the kept part is still the same text
+# read by the same parser; a chat that grew by more than FAR since then is shown from its end instead of being caught up piece by piece.
+FORMAT = hashlib.sha256(b"".join(Path(__file__).with_name(n).read_bytes() for n in ("transcript.py", "history.py"))).digest()
+STAMP_BYTES = 4096
+FAR = 2 << 20
 # Newest-first pages: enough items to fill a screen, read in blocks so huge lines (base64 images) stay whole.
 PAGE_ITEMS = 80
 KEPT_TURNS = 3
@@ -15,8 +24,10 @@ KEPT_RECORDS = 600
 CONTEXT_READ = 4 * 1024 * 1024
 CONTEXT_KEYS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
 BACK_BLOCK = 256 << 10
+EVENT_READ = 256 * 1024
 INTERRUPT = "[Request interrupted by user"
-AGENT_TOOLS = ("Agent", "Task")
+AGENT_TOOLS = ("Agent", "Task", "invoke_subagent", "run_workflow")
+TURN_READ = 32 << 20
 TOOL_USE_ID_RE = re.compile(r"<tool-use-id>\s*([^<\s]{1,200})\s*</tool-use-id>")
 NOTICE_STATUS_RE = re.compile(r"<status>\s*([a-z_]{1,40})\s*</status>")
 NOTICE_DURATION_RE = re.compile(r"<duration_ms>\s*(\d{1,12})\s*</duration_ms>")
@@ -58,12 +69,25 @@ def _args(name: str, data) -> str:
     return json.dumps(data, ensure_ascii=False)
 
 
+def _unquote(value):
+    if isinstance(value, str) and len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                return decoded
+        except (ValueError, RecursionError):
+            pass
+    return value
+
+
 def _agent_fields(name: str, data) -> dict:
     if name not in AGENT_TOOLS or not isinstance(data, dict):
         return {}
     out = {}
-    for key, limit in (("description", 200), ("subagent_type", 80)):
-        value = data.get(key)
+    for key, fallback, limit in (("description", "Description" if name == "run_workflow" else "Role", 200), ("subagent_type", "TypeName", 80)):
+        value = _unquote(data.get(key))
+        if not (isinstance(value, str) and value.strip()):
+            value = _unquote(data.get(fallback))
         if isinstance(value, str) and value.strip():
             out[key] = value.strip()[:limit]
     return out
@@ -96,10 +120,21 @@ def _notice(text: str) -> dict:
     return out
 
 
+def _round(text: str) -> dict:
+    client_id = submission(text)[1]
+    return {**round_of(text), **({"client_id": client_id} if client_id else {})}
+
+
 def queued_prompt(d: dict, ts: str | None) -> list[dict]:
     # A message sent while Claude is working is recorded as a queued_command attachment, not as a user entry.
     att = d.get("attachment")
-    if not isinstance(att, dict) or att.get("type") != "queued_command" or att.get("commandMode") != "prompt":
+    if not isinstance(att, dict) or att.get("type") != "queued_command":
+        return []
+    if att.get("commandMode") == "task-notification" and isinstance(att.get("prompt"), str):
+        # A helper that ends in the middle of a turn is reported only here: without it the page counts the helper as working forever.
+        notice = _notice(att["prompt"])
+        return [{"kind": "wake", "id": f"{d.get('uuid') or ''}:notice", "ts": ts, **notice}] if notice.get("tool_id") else []
+    if att.get("commandMode") != "prompt":
         return []
     # Claude Code in the terminal marks the sender (origin.kind); the stream-json process used by agent chats leaves origin out.
     origin = att.get("origin")
@@ -107,6 +142,8 @@ def queued_prompt(d: dict, ts: str | None) -> list[dict]:
         return []
     if not isinstance(att.get("prompt"), str):
         return []
+    if round_of(att["prompt"]):
+        return [{"kind": "wake", "id": f"{d.get('uuid') or ''}:notice", "ts": ts, **_round(att["prompt"])}]
     text = prompt(att["prompt"])
     if not text:
         return []
@@ -126,7 +163,9 @@ def entries(d: dict) -> list[dict]:
     if kind == "attachment":
         return queued_prompt(d, ts)
     if kind == "system" and d.get("subtype") == "compact_boundary":
-        return []
+        meta = d.get("compactMetadata") if isinstance(d.get("compactMetadata"), dict) else {}
+        sizes = {out: meta[key] for key, out in (("preTokens", "before"), ("postTokens", "after")) if type(meta.get(key)) is int and meta[key] > 0}
+        return [{"kind": "compacted", "id": str(d.get("uuid") or ""), "ts": ts, "auto": meta.get("trigger") == "auto", **sizes}]
     if kind == "system" and d.get("subtype") == "turn_duration":
         return [{"kind": "turn_end", "id": str(d.get("uuid") or ""), "ts": ts}]
     msg = d.get("message")
@@ -160,6 +199,8 @@ def entries(d: dict) -> list[dict]:
                 text = part["text"]
                 if text.startswith(INTERRUPT):
                     out.append({"kind": "interrupted", "id": f"{uid}:{i}", "ts": ts})
+                elif round_of(text):
+                    out.append({"kind": "wake", "id": f"{uid}:{i}", "ts": ts, **_round(raw_text)})
                 elif prompt(text):
                     if user is None:
                         user = {"kind": "user", "id": f"{uid}:{i}", "text": "", "ts": ts}
@@ -180,14 +221,18 @@ def entries(d: dict) -> list[dict]:
         if not isinstance(part, dict):
             continue
         if part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip():
-            out.append({"kind": "assistant", "id": f"{uid}:{i}", "text": part["text"], "ts": ts})
+            shown = visible(part["text"])
+            out.append({"kind": "assistant", "id": f"{uid}:{i}", "text": shown, "ts": ts} if shown else {"kind": "turn_end", "id": f"{uid}:{i}", "ts": ts})
         elif part.get("type") == "thinking" and isinstance(part.get("thinking"), str) and part["thinking"].strip():
             out.append({"kind": "thinking", "id": f"{uid}:{i}", "text": part["thinking"].strip(), "ts": ts})
         elif part.get("type") == "tool_use":
-            name = str(part.get("name") or "Tool")[:80]
+            name, given = str(part.get("name") or "Tool"), part.get("input")
+            if d.get("version") == "agy":
+                name, given = agy_words.spoken(name, given)
+            name = name[:80]
             out.append({"kind": "tool", "id": str(part.get("id") or f"{uid}:{i}"), "name": name,
-                        "args": _args(name, part.get("input")), "ts": ts, **_agent_fields(name, part.get("input"))})
-    if msg.get("stop_reason") == "end_turn" and out and out[-1]["kind"] != "thinking":
+                        "args": _args(name, given), "ts": ts, **_agent_fields(name, given)})
+    if msg.get("stop_reason") == "end_turn" and out and out[-1]["kind"] not in ("thinking", "turn_end"):
         out[-1]["final"] = True
     return out
 
@@ -198,7 +243,7 @@ def status(items: list[dict], prev: str = "unknown") -> str:
     for it in items:
         k = it["kind"]
         if k in ("user", "wake"):
-            state = "thinking"
+            state = "running" if k == "wake" and pending else "thinking"
         elif k == "tool":
             pending.add(it["id"])
             state = "running"
@@ -233,6 +278,26 @@ def _boundary(record) -> bool:
     return isinstance(record, dict) and record.get("type") == "system" and record.get("subtype") == "compact_boundary"
 
 
+def last_event(path, fallback):
+    """Time of the newest timestamped record: Claude rewrites untimed metadata (titles, modes) while idle, so mtime is not activity."""
+    try:
+        with open(path, 'rb') as stream:
+            size = os.fstat(stream.fileno()).st_size
+            stream.seek(max(0, size - EVENT_READ))
+            lines = stream.read().splitlines()
+    except OSError:
+        return fallback
+    for raw in reversed(lines):
+        if b'"timestamp"' not in raw:
+            continue
+        try:
+            value = json.loads(raw).get('timestamp')
+            return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+        except (ValueError, AttributeError, TypeError, RecursionError):
+            continue
+    return fallback
+
+
 def context_tokens(path: Path) -> tuple[int, str]:
     """Tokens in the model's context after the latest answer, and that answer's id; (0, "") after a compaction or if unknown."""
     f, info = _open(path)
@@ -256,14 +321,86 @@ def context_tokens(path: Path) -> tuple[int, str]:
         usage = message.get("usage") if isinstance(message, dict) else None
         if not isinstance(usage, dict):
             continue
+        if record.get("version") == "agy":
+            # agy sums every request of a turn into its usage; only the context size it reports itself is the context.
+            total = usage.get("context_tokens") if type(usage.get("context_tokens")) is int else 0
+            return (total, str(record.get("uuid") or "")) if total > 0 else (0, "")
         total = sum(value for value in (usage.get(key) for key in CONTEXT_KEYS) if isinstance(value, int))
         if total > 0:
             return total, str(record.get("uuid") or "")
     return 0, ""
 
 
-def read_back(path: Path, before: int | None = None) -> dict:
-    """Whole records ending at `before` (default: end of file), read backwards until a page is full.
+def delivered(path: Path, ids: list[str]) -> list[str]:
+    """Which of these portal message ids Claude saved as a user message anywhere in the history, not only in the pages the page has read."""
+    wanted = [i for i in dict.fromkeys(ids) if UUID_RE.fullmatch(i)]
+    if not wanted:
+        return []
+    f, info = _open(path)
+    if f is None or not info.st_size:
+        if f is not None:
+            f.close()
+        return []
+    found = []
+    with f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        for one in wanted:
+            tag = f"<portal-message-id>{one}</portal-message-id>".encode()
+            at = data.rfind(tag)
+            while at >= 0:
+                lo = data.rfind(b"\n", 0, at) + 1
+                hi = data.find(b"\n", at)
+                try:
+                    record = json.loads(data[lo:hi if hi >= 0 else len(data)])
+                except (ValueError, UnicodeError, RecursionError):
+                    record = None
+                if isinstance(record, dict) and record.get("type") == "user" and any(
+                        item.get("kind") == "user" and item.get("client_id") == one for item in entries(record)):
+                    found.append(one)
+                    break
+                at = data.rfind(tag, 0, lo) if lo > 0 else -1
+    return found
+
+
+def stamp(path: Path, at: int) -> str:
+    f, info = _open(path)
+    if f is None:
+        return ""
+    with f:
+        if not 0 <= at <= info.st_size:
+            return ""
+        start = max(0, at - STAMP_BYTES)
+        f.seek(start)
+        return hashlib.sha256(FORMAT + str(at).encode() + b":" + f.read(at - start)).hexdigest()[:20]
+
+
+def page(path: Path, after: int | None = None, tail: bool = False, before: int | None = None, stop: int = 0, seen: str | None = None) -> dict:
+    """One answer for a chat page. `seen` is the stamp of `after` in a history kept on the device: when it no longer fits, or the chat
+    went far ahead, the answer is the end of the chat with `stale`, and the page starts from it."""
+    if before is not None:
+        return read_back(path, before, stop)
+    if tail and after is None:
+        res = _end(path)
+    else:
+        res = read(path, after)
+        if seen and after is not None:
+            stale = "changed" if seen != stamp(path, after) else "far" if res["size"] - after > FAR else ""
+            if stale:
+                res = {**_end(path), "stale": stale}
+            elif not any(turn_begins(item) or turn_ends(item) for item in res["items"]):
+                res["turn_started"] = turn_started(path, after)
+    res["stamp"] = stamp(path, res["next"])
+    return res
+
+
+def _end(path: Path) -> dict:
+    res = read_back(path)
+    if res["start"] and not any(turn_begins(item) or turn_ends(item) for item in res["items"]):
+        res["turn_started"] = turn_started(path, res["start"])
+    return res
+
+
+def read_back(path: Path, before: int | None = None, stop: int = 0) -> dict:
+    """Whole records ending at `before` (default: end of file), read backwards until a page is full or the record at `stop` is reached.
 
     `start` is where the page begins: pass it as the next `before`; 0 means the first record is included.
     `next` is where forward reading continues, so a record still being written stays with the forward reader.
@@ -276,7 +413,7 @@ def read_back(path: Path, before: int | None = None) -> dict:
         end = size if before is None or not 0 <= before <= size else before
         items: list[dict] = []
         buf, lo, start, nxt = b'', end, end, end
-        while start > 0 and len(items) < PAGE_ITEMS:
+        while start > stop and len(items) < PAGE_ITEMS:
             cut = buf.rfind(b'\n', 0, max(0, len(buf) - 1))
             if cut < 0 and lo > 0:
                 lo, prev = max(0, lo - max(BACK_BLOCK, len(buf))), lo
@@ -293,6 +430,48 @@ def read_back(path: Path, before: int | None = None) -> dict:
                 continue
             items[:0] = entries(record)
         return {"items": items, "start": start, "next": nxt, "size": size}
+
+
+TURN_MARKS = (b'"user"', b'"end_turn"', b'"turn_duration"', b'"isApiErrorMessage"', b'"<synthetic>"')
+
+
+def turn_begins(item: dict) -> bool:
+    return item["kind"] in ("user", "wake") and not str(item.get("id")).endswith((":queued", ":notice"))
+
+
+def turn_ends(item: dict) -> bool:
+    return bool(item.get("final")) or item["kind"] in ("turn_end", "interrupted", "turn_unanswered", "turn_error")
+
+
+def turn_started(path: Path, before: int) -> str | None:
+    """When the turn still open at `before` began; None when the answer above it is finished. A long turn pushes its start out of the
+    first page, and the page counts the work time from it. Messages added while Claude works belong to the turn."""
+    f, info = _open(path)
+    if f is None:
+        return None
+    with f:
+        end = min(before, info.st_size)
+        floor = max(0, end - TURN_READ)
+        buf = b''
+        while end > floor:
+            lo = max(floor, end - BACK_BLOCK)
+            f.seek(lo)
+            lines = (f.read(end - lo) + buf).split(b'\n')
+            buf = lines.pop(0) if lo > floor else b''
+            end = lo
+            for raw in reversed(lines):
+                if b'"tool_result"' in raw or not any(mark in raw for mark in TURN_MARKS):
+                    continue
+                try:
+                    items = entries(json.loads(raw))
+                except (ValueError, UnicodeError, RecursionError):
+                    continue
+                for item in reversed(items):
+                    if turn_ends(item):
+                        return None
+                    if turn_begins(item) and item.get("ts"):
+                        return item["ts"]
+    return None
 
 
 def read(path: Path, after: int | None) -> dict:

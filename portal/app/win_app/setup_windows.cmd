@@ -3,9 +3,11 @@ rem Remote Claude installer for Windows. Double-click this file. It installs for
 title Remote Claude setup
 set "RC_SELF=%~f0"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:RC_SELF); $i=$t.IndexOf('#'+'PS-BEGIN'); Invoke-Expression ($t.Substring($i))"
+set "RC_CODE=%ERRORLEVEL%"
+if defined RC_QUIET exit /b %RC_CODE%
 echo.
 pause
-exit /b
+exit /b %RC_CODE%
 #PS-BEGIN
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -13,6 +15,7 @@ try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::
 
 $Portal = '@PORTAL@'
 $Alternates = '@ALTERNATES@'
+$Build = '@BUILD@'
 $FilesB64 = '@FILES_B64@'
 $Python = @{
   AMD64 = @{ Url = '@PYTHON_AMD64_URL@'; Sha = '@PYTHON_AMD64_SHA@' }
@@ -31,12 +34,6 @@ Write-Host ('  Portal: ' + $Portal)
 Write-Host ''
 
 try {
-  Get-Process RemoteClaude, rc-elements -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-  Get-Process pythonw, python -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -and ($_.Path.StartsWith($Root) -or $_.Path.StartsWith($LegacyRoot))
-  } | Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 500
-
   New-Item -ItemType Directory -Force -Path $Root | Out-Null
 
   Write-Host '  Unpacking sources...'
@@ -75,10 +72,14 @@ try {
     }
   }
 
-  $WvCore = Join-Path $Root 'Microsoft.Web.WebView2.Core.dll'
-  $WvForms = Join-Path $Root 'Microsoft.Web.WebView2.WinForms.dll'
-  $WvLoader = Join-Path $Root 'WebView2Loader.dll'
-  if (-not ((Test-Path $WvCore) -and (Test-Path $WvForms) -and (Test-Path $WvLoader))) {
+  # The running app holds these files, so new ones wait in their own folder until it is closed. The mark says which version is in place.
+  # On an ARM computer Windows may run the app as ARM64 or as emulated x64, and each needs its own loader (Program.cs picks it).
+  $WvFiles = @('Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.WinForms.dll', 'WebView2Loader.dll', 'win-x64\WebView2Loader.dll')
+  $WvMark = Join-Path $Root 'webview2.txt'
+  $WvDir = $Root
+  $WvNew = Join-Path $Root 'wv2_new'
+  $Missing = @($WvFiles | Where-Object { -not (Test-Path (Join-Path $Root $_)) })
+  if ($Missing.Count -or -not (Test-Path $WvMark) -or ([IO.File]::ReadAllText($WvMark).Trim() -ne $WebView2Sha)) {
     Write-Host '  Downloading WebView2 SDK (~4 MB)...'
     $PkgZip = Join-Path $Root 'wv2.zip'
     Invoke-WebRequest -UseBasicParsing -Uri $WebView2Url -OutFile $PkgZip
@@ -87,13 +88,16 @@ try {
       throw 'WebView2 SDK checksum mismatch.'
     }
     $PkgOut = Join-Path $Root 'wv2_tmp'
-    if (Test-Path $PkgOut) { Remove-Item $PkgOut -Recurse -Force }
+    foreach ($Old in @($PkgOut, $WvNew)) { if (Test-Path $Old) { Remove-Item $Old -Recurse -Force } }
     Expand-Archive -Path $PkgZip -DestinationPath $PkgOut -Force
     Remove-Item $PkgZip -Force
-    Copy-Item (Join-Path $PkgOut 'lib\net462\Microsoft.Web.WebView2.Core.dll') $WvCore -Force
-    Copy-Item (Join-Path $PkgOut 'lib\net462\Microsoft.Web.WebView2.WinForms.dll') $WvForms -Force
-    Copy-Item (Join-Path $PkgOut ('runtimes\' + $ArchNative + '\native\WebView2Loader.dll')) $WvLoader -Force
+    New-Item -ItemType Directory -Force -Path (Join-Path $WvNew 'win-x64') | Out-Null
+    Copy-Item (Join-Path $PkgOut 'lib\net462\Microsoft.Web.WebView2.Core.dll') $WvNew -Force
+    Copy-Item (Join-Path $PkgOut 'lib\net462\Microsoft.Web.WebView2.WinForms.dll') $WvNew -Force
+    Copy-Item (Join-Path $PkgOut ('runtimes\' + $ArchNative + '\native\WebView2Loader.dll')) $WvNew -Force
+    Copy-Item (Join-Path $PkgOut 'runtimes\win-x64\native\WebView2Loader.dll') (Join-Path $WvNew 'win-x64') -Force
     Remove-Item $PkgOut -Recurse -Force
+    $WvDir = $WvNew
   }
 
   $HasRuntime = $false
@@ -155,20 +159,23 @@ try {
   Write-Host '  Building RemoteClaude.exe and rc-elements.exe...'
   $OutExe = Join-Path $Root 'RemoteClaude.exe'
   $OutElem = Join-Path $Root 'rc-elements.exe'
+  $NewExe = Join-Path $Root 'RemoteClaude.new.exe'
+  $NewElem = Join-Path $Root 'rc-elements.new.exe'
   $AppArgs = @(
-    '/nologo', '/optimize+', '/platform:anycpu', '/target:winexe', ('/out:' + $OutExe),
+    '/nologo', '/optimize+', '/platform:anycpu', '/target:winexe', ('/out:' + $NewExe),
     ('/win32manifest:' + (Join-Path $Root 'app.manifest')),
     '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Net.Http.dll', '/r:System.Web.Extensions.dll',
-    ('/r:' + $WvCore), ('/r:' + $WvForms)
+    ('/r:' + (Join-Path $WvDir $WvFiles[0])), ('/r:' + (Join-Path $WvDir $WvFiles[1]))
   )
   if (Test-Path $IconIco) { $AppArgs += ('/win32icon:' + $IconIco) }
   $AppArgs += (Join-Path $Root 'Program.cs')
+  $AppArgs += (Join-Path $Root 'Browser.cs')
   & $Csc @AppArgs
   if ($LASTEXITCODE -ne 0) { throw ('RemoteClaude.exe build failed with code ' + $LASTEXITCODE) }
 
   $Wpf = Join-Path $Fw 'WPF'
   $ElemArgs = @(
-    '/nologo', '/optimize+', '/platform:anycpu', '/target:exe', ('/out:' + $OutElem),
+    '/nologo', '/optimize+', '/platform:anycpu', '/target:exe', ('/out:' + $NewElem),
     ('/r:' + (Join-Path $Wpf 'UIAutomationClient.dll')),
     ('/r:' + (Join-Path $Wpf 'UIAutomationTypes.dll')),
     ('/r:' + (Join-Path $Wpf 'WindowsBase.dll')),
@@ -178,9 +185,31 @@ try {
   & $Csc @ElemArgs
   if ($LASTEXITCODE -ne 0) { throw ('rc-elements.exe build failed with code ' + $LASTEXITCODE) }
 
+  Get-Process RemoteClaude, rc-elements -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+  Get-Process pythonw, python -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and ($_.Path.StartsWith($Root) -or $_.Path.StartsWith($LegacyRoot))
+  } | Stop-Process -Force -ErrorAction SilentlyContinue
+  $Moved = $false
+  for ($n = 0; $n -lt 20 -and -not $Moved; $n++) {
+    Start-Sleep -Milliseconds 500
+    try {
+      if ($WvDir -eq $WvNew) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Root 'win-x64') | Out-Null
+        foreach ($Name in $WvFiles) { Copy-Item (Join-Path $WvNew $Name) (Join-Path $Root $Name) -Force }
+        [IO.File]::WriteAllText($WvMark, $WebView2Sha)
+      }
+      if (Test-Path $NewExe) { Move-Item $NewExe $OutExe -Force }
+      if (Test-Path $NewElem) { Move-Item $NewElem $OutElem -Force }
+      $Moved = $true
+    } catch { }
+  }
+  if (-not $Moved) { throw 'The old version is still running. Close Remote Claude and try again.' }
+  if (Test-Path $WvNew) { Remove-Item $WvNew -Recurse -Force -ErrorAction SilentlyContinue }
+  Copy-Item (Join-Path $Root 'app.config') ($OutExe + '.config') -Force
+
   $AltList = @()
   if ($Alternates) { $AltList = @($Alternates -split '\s+' | Where-Object { $_ }) }
-  $AppCfg = @{ portal = $Portal; alternates = $AltList } | ConvertTo-Json -Compress
+  $AppCfg = @{ portal = $Portal; alternates = $AltList; build = $Build } | ConvertTo-Json -Compress
   [IO.File]::WriteAllText((Join-Path $Root 'app.json'), $AppCfg, (New-Object System.Text.UTF8Encoding $false))
 
   $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -214,4 +243,5 @@ try {
 } catch {
   Write-Host ''
   Write-Host ('  Setup failed: ' + $_.Exception.Message) -ForegroundColor Red
+  exit 1
 }

@@ -4,6 +4,7 @@ The push itself is empty, so nothing about a chat passes through Google or Apple
 A push needs only a VAPID signature (RFC 8292), which the system openssl makes, so there is no new dependency.
 """
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -23,9 +24,12 @@ PUSH_HOSTS = re.compile(r"(fcm\.googleapis\.com|updates\.push\.services\.mozilla
 KEPT_DEVICES = 8
 WATCHING_FOR = 45
 BODY_MAX = 180
+REPEAT_AFTER = 60
+RECENT_FOR = 600
+RECENT_KEPT = 5
+KEEP_UNDELIVERED = 4 * 3600
 log = logging.getLogger("portal.notify")
 _lock = threading.RLock()
-_latest: dict[str, dict] = {}
 _watching: dict[str, dict[str, float]] = {}
 
 
@@ -124,6 +128,39 @@ def remember(uid: str, endpoint: str) -> None:
         _save(data)
 
 
+def _notes() -> dict[str, list[dict]]:
+    try:
+        data = json.loads((folder() / "latest.json").read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def keep_note(uid: str, note: dict) -> bool:
+    """Saved on disk, so a push that arrives after a portal restart still has its text. False for the same words again within a
+    minute: the phone already has them."""
+    with _lock:
+        data = _notes()
+        found = [n for n in data.get(uid, []) if isinstance(n, dict)]
+        if any(n.get("tag") == note["tag"] and n.get("body") == note["body"] and note["at"] - n.get("at", 0) < REPEAT_AFTER
+               for n in found):
+            return False
+        data[uid] = [*[n for n in found if n.get("tag") != note["tag"]], note][-RECENT_KEPT:]
+        path = folder() / "latest.json"
+        temp = path.with_name(".latest.tmp")
+        temp.write_text(json.dumps(data))
+        os.chmod(temp, 0o600)
+        os.replace(temp, path)
+        return True
+
+
+def recent(uid: str, now=None) -> list[dict]:
+    """The last note and every other one of the last ten minutes, oldest first."""
+    now = now or time.time()
+    found = _notes().get(uid, [])
+    return [n for i, n in enumerate(found) if i == len(found) - 1 or now - n.get("at", 0) < RECENT_FOR]
+
+
 def seen(uid: str, client: str, focused: bool, now=None) -> None:
     clients = _watching.setdefault(uid, {})
     if focused:
@@ -137,8 +174,10 @@ def watching(uid: str, now=None) -> bool:
     return any(now - at < WATCHING_FOR for at in _watching.get(uid, {}).values())
 
 
-def post(endpoint: str) -> int:
-    headers = {"Authorization": f"vapid t={token(endpoint)}, k={public_key()}", "TTL": "86400", "Urgency": "high"}
+def post(endpoint: str, tag: str) -> int:
+    # Topic: while the phone is offline the push service keeps one notification per chat, not a pile of them.
+    headers = {"Authorization": f"vapid t={token(endpoint)}, k={public_key()}", "TTL": str(KEEP_UNDELIVERED), "Urgency": "high",
+               "Topic": encode(hashlib.sha256(tag.encode()).digest())[:32]}
     with httpx.Client(timeout=15, follow_redirects=False) as client:
         return client.post(endpoint, headers=headers).status_code
 
@@ -148,12 +187,14 @@ def push(uid: str, title: str, body: str, url: str, tag: str, even_if_watching=F
     if not even_if_watching and watching(uid):
         return 0
     # Kept even with no browser subscribed: the Mac app asks for it itself.
-    _latest[uid] = {"title": title[:80], "body": " ".join(body.split())[:BODY_MAX], "url": url, "tag": tag, "at": time.time()}
+    note = {"title": title[:80], "body": " ".join(body.split())[:BODY_MAX], "url": url, "tag": tag, "at": time.time()}
+    if not keep_note(uid, note) and not even_if_watching:
+        return 0
     found = devices(uid)
     sent = 0
     for endpoint in found:
         try:
-            status = post(endpoint)
+            status = post(endpoint, tag)
         except (OSError, httpx.HTTPError, subprocess.SubprocessError):
             log.warning("a notification could not be sent")
             continue
@@ -203,6 +244,7 @@ def build_router() -> APIRouter:
 
     @router.get("/latest")
     def latest():
-        return {"message": _latest.get(users.uid())}
+        found = recent(users.uid())
+        return {"message": found[-1] if found else None, "recent": found}
 
     return router

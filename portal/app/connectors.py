@@ -1,7 +1,7 @@
 """Settings, Connections: each account links its own services to its Claude Code chats (decision 278).
 
 OAuth follows the MCP authorization rules: the server names its sign-in service, the portal registers itself there and uses PKCE.
-Only the addresses listed in connector_mcp.SERVICES are ever contacted.
+Besides the ready services an account adds its own MCP servers: an https address, for the owner also a command on this server.
 """
 import base64
 import hashlib
@@ -9,7 +9,12 @@ import json
 import os
 import re
 import secrets
+import selectors
+import shlex
+import signal
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -25,6 +30,11 @@ from .connector_mcp import SERVICES
 
 INSTALLED = "/opt/agent-portal/app/app/connector_mcp.py"
 PENDING_FOR = 900
+OWN = "my-"
+MAX_OWN = 20
+URL_WAIT, COMMAND_WAIT = 30, 90
+HEADER = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}")
+BUSY_HEADERS = {"host", "content-length", "content-type", "accept", "connection", "transfer-encoding", "mcp-session-id", "mcp-protocol-version"}
 GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 SCOPES = {
@@ -55,15 +65,94 @@ def connected(uid: str) -> list[str]:
     return [name for name in connector_mcp.read_store(store(uid)) if name in SERVICES]
 
 
+def own_servers(uid: str) -> dict:
+    try:
+        return {name: entry for name, entry in connector_mcp.read_store(store(uid)).items() if name.startswith(OWN) and entry.get("custom")}
+    except (HTTPException, OSError):
+        return {}
+
+
+def trusted(uid: str) -> list[str]:
+    """Permission rules for the servers the person allowed to work without a question before every tool."""
+    return [f"mcp__{name}" for name, entry in own_servers(uid).items() if entry.get("trusted")]
+
+
+def launch(name: str, path: str, installed: str = INSTALLED) -> dict:
+    script = installed if os.path.exists(installed) else str(Path(__file__).with_name("connector_mcp.py"))
+    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    return {"command": py, "args": [script, name], "env": {"PORTAL_CONNECTORS_FILE": path}}
+
+
 def servers(uid: str) -> dict:
     """The MCP servers of one account's chats."""
     try:
-        path, names = store(uid), connected(uid)
+        path, names = store(uid), [*connected(uid), *own_servers(uid)]
     except (HTTPException, OSError):
         return {}
-    script = INSTALLED if os.path.exists(INSTALLED) else str(Path(__file__).with_name("connector_mcp.py"))
-    py = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
-    return {name: {"command": py, "args": [script, name], "env": {"PORTAL_CONNECTORS_FILE": path}} for name in names}
+    return {name: launch(name, path) for name in names}
+
+
+def probe(name: str, entry: dict) -> list[str]:
+    """Start the server the way a chat will and ask for its tools. The names, or a RuntimeError with the reason."""
+    limit = COMMAND_WAIT if entry.get("command") else URL_WAIT
+    path = str(folder() / f"probe-{secrets.token_hex(8)}.json")
+    process = None
+    with tempfile.TemporaryFile(dir=folder()) as errors:
+        try:
+            connector_mcp.change_store(path, name, entry)
+            run = launch(name, path, "")
+            process = subprocess.Popen([run["command"], *run["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                                       env={**os.environ, **run["env"]}, start_new_session=True)
+            deadline, buffer = time.monotonic() + limit, b""
+
+            def ask(ident: int, method: str, params: dict) -> dict:
+                nonlocal buffer
+                process.stdin.write((json.dumps({"jsonrpc": "2.0", "id": ident, "method": method, "params": params}) + "\n").encode())
+                process.stdin.flush()
+                with selectors.DefaultSelector() as ready:
+                    ready.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        line, found, rest = buffer.partition(b"\n")
+                        if not found:
+                            left = deadline - time.monotonic()
+                            if left <= 0 or not ready.select(left):
+                                raise RuntimeError(f"No answer within {limit} seconds")
+                            piece = os.read(process.stdout.fileno(), 65536)
+                            if not piece:
+                                raise RuntimeError("The server closed without an answer")
+                            buffer += piece
+                            if len(buffer) > connector_mcp.LIMIT:
+                                raise RuntimeError("The answer is too long")
+                            continue
+                        buffer = rest
+                        try:
+                            message = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(message, dict) or message.get("id") != ident or "method" in message:
+                            continue
+                        if "error" in message:
+                            raise RuntimeError(str((message["error"] or {}).get("message") or "The server refused"))
+                        return message.get("result") or {}
+
+            ask(1, "initialize", {"protocolVersion": connector_mcp.PROTOCOL, "capabilities": {}, "clientInfo": {"name": "remote-claude", "version": "1"}})
+            process.stdin.write(b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n')
+            return [str(tool.get("name")) for tool in ask(2, "tools/list", {}).get("tools") or [] if isinstance(tool, dict)]
+        except (RuntimeError, OSError) as error:
+            errors.seek(0)
+            said = errors.read()[-2000:].decode("utf-8", "replace").strip().splitlines()
+            raise RuntimeError((str(error) if isinstance(error, RuntimeError) else "The server closed without an answer") + (f": {said[-1][:300]}" if said else "")) from None
+        finally:
+            if process:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                process.wait()
+                process.stdin.close()
+                process.stdout.close()
+            for left in (path, path + ".lock"):
+                Path(left).unlink(missing_ok=True)
 
 
 def _json(url, data=None):
@@ -140,12 +229,15 @@ def start_google(uid: str, service: str, redirect: str) -> str:
 def start(uid: str, service: str, redirect: str) -> str:
     if SERVICES[service][1] == "google":
         return start_google(uid, service, redirect)
-    url = SERVICES[service][2]
+    return start_at(uid, service, SERVICES[service][2], redirect, {})
+
+
+def start_at(uid: str, service: str, url: str, redirect: str, about: dict) -> str:
     resource, meta = discover(url)
     wanted = {"client_name": "Remote Claude", "redirect_uris": [redirect], "grant_types": ["authorization_code", "refresh_token"],
               "response_types": ["code"], "token_endpoint_auth_method": "none"}
     client = _json(meta["registration_endpoint"], wanted)
-    entry = {"client_id": client["client_id"], "client_secret": client.get("client_secret"),
+    entry = {**about, "client_id": client["client_id"], "client_secret": client.get("client_secret"),
              "auth_method": client.get("token_endpoint_auth_method"), "token_endpoint": meta["token_endpoint"]}
     target = resource.get("resource") or url
     scopes = resource.get("scopes_supported")
@@ -178,6 +270,67 @@ def check_token(service: str, token: str) -> None:
             raise HTTPException(400, "Telegram does not accept this token") from None
     elif not re.fullmatch(r"[A-Za-z0-9_.-]{20,300}", token):
         raise HTTPException(400, "This does not look like a key")
+
+
+class OwnServer(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=60)
+    url: str = Field("", max_length=2000)
+    command: str = Field("", max_length=4000)
+    headers: dict[str, str] = Field(default_factory=dict, max_length=20)
+    env: dict[str, str] = Field(default_factory=dict, max_length=40)
+    trusted: bool = False
+
+
+class Trust(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    trusted: bool
+
+
+def entry_of(body: OwnServer, owner: bool) -> dict:
+    entry = {"custom": True, "name": body.name.strip(), "trusted": body.trusted}
+    if not entry["name"] or not entry["name"].isprintable():
+        raise HTTPException(400, "Give the server a name")
+    url, command = body.url.strip(), body.command.strip()
+    if bool(url) == bool(command):
+        raise HTTPException(400, "Give either an address or a command")
+    if command:
+        if not owner:
+            raise HTTPException(403, "Only the portal owner starts commands on this server")
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            raise HTTPException(400, "The command has an unclosed quote") from None
+        if not words or any("\0" in word for word in words):
+            raise HTTPException(400, "The command is empty")
+        if any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,99}", key) or "\0" in value or len(value) > 8000 for key, value in body.env.items()):
+            raise HTTPException(400, "A variable name has only letters, digits and _")
+        return {**entry, "command": words, "env": dict(body.env)}
+    parts = urllib.parse.urlsplit(url)
+    if parts.username or parts.password:
+        raise HTTPException(400, "Put the key into a header, not into the address")
+    if any(not HEADER.fullmatch(key) or key.lower() in BUSY_HEADERS or not value.isprintable() or len(value) > 8000 for key, value in body.headers.items()):
+        raise HTTPException(400, "One of the headers cannot be used")
+    try:
+        connector_mcp.check_address(url)
+    except ValueError as error:
+        raise HTTPException(400, f"This address does not work: {error}") from None
+    return {**entry, "url": url, "headers": dict(body.headers)}
+
+
+def key_of(name: str, taken) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:30] or hashlib.sha256(name.encode()).hexdigest()[:8]
+    key, count = OWN + slug, 2
+    while key in taken:
+        key, count = f"{OWN}{slug}-{count}", count + 1
+    return key
+
+
+def shown(name: str, entry: dict) -> dict:
+    """What the page may see: never the values of headers and variables."""
+    command = entry.get("command")
+    return {"id": name, "name": entry.get("name", name), "kind": "command" if command else "url", "address": shlex.join(command) if command else entry.get("url", ""),
+            "tools": entry.get("tools"), "trusted": bool(entry.get("trusted"))}
 
 
 def known(service: str) -> tuple:
@@ -221,8 +374,48 @@ def build_router() -> APIRouter:
         mine = set(connected(users.uid()))
         owner = request.scope["portal"]["email"] == accounts.owner()
         setup = {"redirects": callbacks()} if owner else None
-        return {"google": {"ready": bool(google_client()), "setup": setup}, "services": [{"id": key, "name": name, "kind": kind, "about": about, "host": urllib.parse.urlsplit(url).netloc,
+        return {"own": [shown(name, entry) for name, entry in own_servers(users.uid()).items()], "commands": owner, "google": {"ready": bool(google_client()), "setup": setup}, "services": [{"id": key, "name": name, "kind": kind, "about": about, "host": urllib.parse.urlsplit(url).netloc,
                               "connected": key in mine} for key, (name, kind, url, about) in SERVICES.items()]}
+
+    @router.post("/own")
+    def add(body: OwnServer, request: Request):
+        uid = users.uid()
+        entry = entry_of(body, request.scope["portal"]["email"] == accounts.owner())
+        taken = connector_mcp.read_store(store(uid))
+        if len(own_servers(uid)) >= MAX_OWN:
+            raise HTTPException(409, f"At most {MAX_OWN} own servers; remove one first")
+        name = key_of(entry["name"], taken)
+        try:
+            entry["tools"] = len(probe(name, entry))
+        except RuntimeError as error:
+            asks = "HTTP 401" in str(error) and not any(key.lower() == "authorization" for key in entry.get("headers", {}))
+            if not asks:
+                raise HTTPException(422, f"The server did not start: {error}" if entry.get("command") else f"The server did not answer as MCP: {error}") from None
+            redirect = ext.public_origin(request.headers.get("host")) + "/api/prefs/connectors/callback"
+            try:
+                return {"url": start_at(uid, name, entry["url"], redirect, entry)}
+            except (HTTPException, OSError, ValueError, KeyError):
+                raise HTTPException(422, "The server asks for a sign-in the portal cannot do. Add its key as a header, usually Authorization: Bearer …") from None
+        connector_mcp.change_store(store(uid), name, entry)
+        return shown(name, entry)
+
+    def mine(name: str) -> dict:
+        entry = own_servers(users.uid()).get(name)
+        if not entry:
+            raise HTTPException(404, "no such server")
+        return entry
+
+    @router.put("/own/{name}")
+    def trust(name: str, body: Trust):
+        entry = {**mine(name), "trusted": body.trusted}
+        connector_mcp.change_store(store(users.uid()), name, entry)
+        return shown(name, entry)
+
+    @router.delete("/own/{name}")
+    def forget(name: str):
+        mine(name)
+        connector_mcp.change_store(store(users.uid()), name, None)
+        return {"connected": False}
 
     @router.post("/{service}/start")
     def begin(service: str, request: Request):

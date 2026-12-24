@@ -1,14 +1,11 @@
 import asyncio
-import json
 import logging
 import math
-import os
 import time
-from datetime import datetime
 
 from fastapi import HTTPException
 
-from . import agentctl, chat_lifecycle, chat_models, cli_controls, config, decision, models, pcguard, prefs, temporary, tmuxctl, transcript, uploads, users
+from . import agentctl, chat_lifecycle, chat_models, cli_controls, config, decision, models, pcguard, persistent, prefs, temporary, tmuxctl, transcript, uploads, users
 from .history import UUID_RE
 
 log = logging.getLogger(__name__)
@@ -31,31 +28,10 @@ async def touch(name):
         raise tmuxctl.TmuxError(503, 'Could not record chat activity')
 
 
-TAIL = 256 * 1024
 COMPACT_TOKENS = 80_000
 COMPACT_IDLE = 55 * 60
 CACHE_HOT_WINDOW = 58 * 60
 _compact_tried: dict[str, str] = {}
-
-
-def last_event(path, fallback):
-    """Time of the newest timestamped record: Claude rewrites untimed metadata (titles, modes) while idle, so mtime is not activity."""
-    try:
-        with open(path, 'rb') as stream:
-            size = os.fstat(stream.fileno()).st_size
-            stream.seek(max(0, size - TAIL))
-            lines = stream.read().splitlines()
-    except OSError:
-        return fallback
-    for raw in reversed(lines):
-        if b'"timestamp"' not in raw:
-            continue
-        try:
-            value = json.loads(raw).get('timestamp')
-            return datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
-        except (ValueError, AttributeError, TypeError, RecursionError):
-            continue
-    return fallback
 
 
 def file_stamp(sid):
@@ -63,7 +39,7 @@ def file_stamp(sid):
     if path is None:
         return None
     st = path.stat()
-    return st.st_mtime_ns, st.st_size, last_event(path, st.st_mtime)
+    return st.st_mtime_ns, st.st_size, transcript.last_event(path, st.st_mtime)
 
 
 def compaction_due(sid):
@@ -80,7 +56,7 @@ def compaction_due(sid):
 async def start_compaction(name):
     try:
         if agentctl.has(name):
-            await agentctl.chat_for(name).compact()
+            await agentctl.chat_for(name).compact(why="idle")
         else:
             if not cli_controls.idle(await cli_controls.capture(name)):
                 return False
@@ -141,7 +117,7 @@ async def migrate(item, sid):
 async def expire_temporary(item, sid):
     """Clear temporary chat messages after its inactivity timeout while keeping the chat session active."""
     name = item['name']
-    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working):
+    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working) or persistent.holds_awake(sid):
         return
     timeout = await asyncio.to_thread(prefs.temp_timeout_seconds)
     if timeout is None:
@@ -160,7 +136,7 @@ async def expire_temporary(item, sid):
     records = await asyncio.to_thread(chat_lifecycle.load)
     remembered = await asyncio.to_thread(chat_models.snapshot, sid, records)
     choice = remembered.get('model')
-    reset_to_auto = decision.available() and (choice in (None, 'default', decision.AUTO) or bool(remembered.get('auto')))
+    reset_to_auto = temporary.keeps_auto(records.get(sid))
     if reset_to_auto:
         await tmuxctl.kill(name)
         tmuxctl._recent_claude.pop(name, None)
@@ -169,11 +145,13 @@ async def expire_temporary(item, sid):
                                 model=decision.AUTO, model_source='auto', model_saved_at=now, effort=None, auto=None, acp=None, engine=None)
         log.info('Temporary chat cleared after idle timeout and reset to Auto')
         return
-    if choice in (None, 'default', decision.AUTO):
-        model = await asyncio.to_thread(models.validate, models.LATEST['sonnet'])
+    if choice in (None, 'default', decision.AUTO) or (records.get(sid) or {}).get('model_source') in ('auto', 'default') or models.retired((records.get(sid) or {}).get('model')):
+        model = await asyncio.to_thread(models.validate, models.clamp_model_for_user(models.DEFAULT))
+        saved_effort, launch_source = models.TEMPORARY_EFFORT, 'default'
     else:
-        model = await asyncio.to_thread(models.validate, models.clamp_model_for_user(choice) if models.is_guest() else choice)
-    saved_effort = remembered.get('effort') if remembered.get('model') == model and remembered.get('effort') in chat_models.EFFORTS else None
+        launch_source = 'launch_requested'
+        model = await asyncio.to_thread(models.validate, models.clamp_model_for_user(choice))
+        saved_effort = remembered.get('effort') if remembered.get('model') == model and remembered.get('effort') in chat_models.EFFORTS else None
     effort = (models.fit_effort_for_user(model, saved_effort) or None) if saved_effort else None
     if not models.efforts_for_user(model):
         effort = None
@@ -192,7 +170,7 @@ async def expire_temporary(item, sid):
         await tmuxctl._create_unlocked(name, item['path'], True, command, tag=sid, model=model, effort=effort)
     except (OSError, HTTPException, tmuxctl.TmuxError):
         await asyncio.to_thread(chat_lifecycle.save, sid, False, item['path'], now, temporary=True,
-                                model=model, model_source='launch_requested', model_saved_at=now, effort=effort, effort_model=model,
+                                model=model, model_source=launch_source, model_saved_at=now, effort=effort, effort_model=model,
                                 engine=models.engine_of(model))
         raise
     finally:
@@ -201,8 +179,8 @@ async def expire_temporary(item, sid):
         if email_tok is not None:
             users.email.reset(email_tok)
     await asyncio.to_thread(chat_lifecycle.save, sid, True, item['path'], now, temporary=True,
-                            model=model, model_source='launch_requested', model_saved_at=now, effort=effort, effort_model=model,
-                            engine=models.engine_of(model))
+                            model=model, model_source=launch_source, model_saved_at=now, effort=effort, effort_model=model,
+                            engine=models.engine_of(model), auto=None)
     log.info('Temporary chat cleared after idle timeout and restarted fresh')
 
 
@@ -219,7 +197,7 @@ async def expire(item, sid, occupied):
     # how long the chat has been quiet; its input time and transcript say that. A terminal chat's activity is the tmux clock.
     seen = 0 if agentctl.has(name) else item['activity']
     last = max(last, seen, item['created'], before[2] if before else 0)
-    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working):
+    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working) or persistent.holds_awake(sid):
         return
     idle = now - last
     limit = await asyncio.to_thread(prefs.idle_seconds)

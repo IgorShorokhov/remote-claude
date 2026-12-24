@@ -32,16 +32,6 @@ PC_ROOT = _real(PC_LINK)
 PC_STATUS_FILE = Path(os.environ.get("PORTAL_PC_STATUS", "/run/agent-status/pc.json"))
 PC_TIMEOUT = 2.0
 PC_STALE_SECONDS = 300
-SYNC_STATUS_FILE = Path(os.environ.get("PORTAL_SYNC_STATUS", "/run/agent-status/sync/sync.json"))
-SYNC_GUI_SOCK = Path(os.environ.get("PORTAL_SYNC_SOCK", "/run/agent-syncthing/gui.sock"))
-SYNCTHING_CONFIG = Path(
-    os.environ.get("PORTAL_SYNC_CONFIG", str(HOME / ".local" / "state" / "syncthing" / "config.xml"))
-)
-BACKUP_STATUS_FILE = Path(os.environ.get("PORTAL_BACKUP_STATUS", "/run/agent-status/backup/backup.json"))
-BACKUP_STALE_SECONDS = 36 * 3600
-SYNC_STALE_SECONDS = 90
-SYNC_TIMEOUT = 1.0
-SYNC_FOLDERS = ("work", "backups", "project")
 TMUX_BIN = os.environ.get("PORTAL_TMUX_BIN", "tmux")
 TMUX_SOCKET = os.environ.get("PORTAL_TMUX_SOCKET", f"/tmp/tmux-{os.getuid()}/default")
 CLAUDE_BIN = os.environ.get("PORTAL_CLAUDE_BIN", "claude")
@@ -50,7 +40,7 @@ MAX_CLAUDE_TOTAL = 100
 CHAT_IDLE_SECONDS = 60 * 60
 PRUNE_INTERVAL = 6 * 60 * 60
 MAX_TOTAL_SESSIONS = 100
-MAX_TERM_CLIENTS = 8
+MAX_TERM_CLIENTS = 64
 
 # Chats run as Claude Code processes spoken to in stream-json ("agent") or as tmux terminals ("tmux", the old way, kept for rollback).
 # The processes live in the agent host service (infra/96-agent-host.sh).

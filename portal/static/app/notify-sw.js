@@ -1,14 +1,37 @@
 self.addEventListener('install', () => self.skipWaiting())
 
+// The time of the newest notification already shown: one the person has swiped away must not come back with the next push.
+const LAST_SHOWN = '/app/last-shown'
+const lastShown = () =>
+  caches
+    .open('portal-notes')
+    .then((cache) => cache.match(LAST_SHOWN))
+    .then((found) => (found ? found.text() : '0'))
+    .then(Number)
+    .catch(() => 0)
+const keepShown = (at) =>
+  caches
+    .open('portal-notes')
+    .then((cache) => cache.put(LAST_SHOWN, new Response(String(at))))
+    .catch(() => undefined)
+
 self.addEventListener('push', (event) => {
   const fallback = { title: 'Claude', body: 'Something needs your attention', url: '/', tag: 'portal' }
   event.waitUntil(
     fetch('/api/prefs/notifications/latest', { credentials: 'include' })
       .then((response) => (response.ok ? response.json() : null))
       .catch(() => null)
-      .then((data) => {
-        const note = (data && data.message) || fallback
-        return self.registration.showNotification(note.title, { body: note.body, tag: note.tag, renotify: true, icon: '/app/icon-192.png', data: { url: note.url } })
+      .then(async (data) => {
+        const notes = data && data.recent && data.recent.length ? data.recent : [(data && data.message) || fallback]
+        const last = await lastShown()
+        const fresh = notes.filter((note) => !note.at || note.at > last)
+        const list = fresh.length ? fresh : [notes[notes.length - 1]]
+        await keepShown(Math.max(last, ...notes.map((note) => note.at || 0)))
+        await Promise.all(
+          list.map((note) =>
+            self.registration.showNotification(note.title, { body: note.body, tag: note.tag, renotify: fresh.length > 0, icon: '/app/icon-192.png', data: { url: note.url } }),
+          ),
+        )
       }),
   )
 })

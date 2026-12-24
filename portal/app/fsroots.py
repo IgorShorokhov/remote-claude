@@ -241,9 +241,5 @@ async def alist_subdirs(path: Path, roots) -> list[str]:
     return await pcguard.call(list_subdirs, path, roots, pc=pcguard.is_pc_path(path))
 
 
-async def amake_subdir(parent: str, name: str, roots) -> Path:
-    return await pcguard.call(make_subdir, expand_user(parent), name, roots, pc=False)
-
-
 async def aremove_dir(value, confirm, roots) -> None:
     return await pcguard.call(remove_dir, value, confirm, roots, pc=False)

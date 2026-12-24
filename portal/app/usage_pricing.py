@@ -1,4 +1,6 @@
-"""Standard global Claude API token rates (USD/MTok), https://platform.claude.com/docs/en/about-claude/pricing."""
+"""Standard global API token rates (USD/MTok): Claude from https://platform.claude.com/docs/en/about-claude/pricing,
+Gemini 4 and Helium from https://aistudio.google.com/docs/pricing and the Vertex AI page (global, standard tier, December 2026).
+The Orchestrator models have no price of their own; they are priced as the Gemini 4 model they run on."""
 import re
 from typing import NamedTuple
 
@@ -51,27 +53,34 @@ class Rate(NamedTuple):
 RATES = {
     'claude-haiku-5-5': Rate(.10, .01, .50),
     'claude-haiku-4-5': Rate(1, .10, 5),
+    'claude-sonnet-5-6': Rate(2, .10, 10),
     'claude-sonnet-5-5': Rate(2, .10, 10),
     'claude-sonnet-5': Rate(2, .20, 10),
     **dict.fromkeys(('claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-sonnet-4'), Rate(3, .30, 15)),
+    'claude-opus-5-6': Rate(4, .20, 20),
     'claude-opus-5-5': Rate(4, .20, 20),
     **dict.fromkeys(('claude-opus-5', 'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-opus-4-5'), Rate(5, .50, 25)),
     **dict.fromkeys(('claude-opus-4-1', 'claude-opus-4'), Rate(15, 1.50, 75)),
     **dict.fromkeys(('claude-fable-5-2', 'claude-mythos-5-2'), Rate(8, .20, 40)),
     **dict.fromkeys(('claude-fable-5-1', 'claude-mythos-5-1'), Rate(10, .25, 50)),
     **dict.fromkeys(('claude-fable-5', 'claude-mythos-5'), Rate(10, 1, 50)),
+    **dict.fromkeys(('gemini-4-neon', 'gemini-pro-orchestrator-neon'), Rate(3, .15, 15)),
+    **dict.fromkeys(('gemini-4-carbon', 'gemini-pro-orchestrator', 'gemini-4-argon', 'gemini-pro-orchestrator-argon'), Rate(4, .20, 20)),
+    **dict.fromkeys(('gemini-helium', 'gemini-4-hydrogen'), Rate(1.50, .075, 7.50)),
 }
 HAIKU_LONG = Rate(.50, .05, 2.50)
 SUFFIX = re.compile(r'(?:-\d{8}(?:\[1m\])?|\[1m\])$')
 
 
 def model_id(raw):
+    if raw.startswith('agy:'):
+        raw = raw[4:]
     base = SUFFIX.sub('', raw)
     return base if base in RATES else raw or 'unknown'
 
 
 def model_label(mid):
-    if mid in models.GOOGLE_IDS:
+    if mid in models.GOOGLE_IDS or mid in models.GOOGLE_RETIRED:
         return models.label(mid)
     if mid not in RATES:
         return mid

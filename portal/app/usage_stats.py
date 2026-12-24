@@ -20,7 +20,10 @@ log = logging.getLogger('portal.usage')
 CACHE_SECONDS = 15
 _lock = threading.Lock()
 _snapshot_lock = threading.Lock()
+CACHE_VERSION = 1
+CACHE_EVERY = 600.0
 _files: dict[str, dict] = {}
+_disk: dict = {'loaded': False, 'saved': 0.0, 'dirty': False}
 _result: dict = {'at': 0.0, 'data': None}
 
 
@@ -32,11 +35,12 @@ class Record:
     sid: str
     latest: float
     final: bool
+    provider: str = 'claude'
 
     def merge(self, other):
         best = max((self, other), key=lambda r: (r.final, r.latest, r.tokens.total, r.tokens, r.model))
         first = min((self, other), key=lambda r: (r.when, r.sid))
-        return Record(first.when, best.model, best.tokens, first.sid, best.latest, best.final)
+        return Record(first.when, best.model, best.tokens, first.sid, best.latest, best.final, best.provider)
 
 
 def _record(raw, sid, subagent):
@@ -59,7 +63,9 @@ def _record(raw, sid, subagent):
             origin = sid
         tokens = Tokens.from_usage(msg['usage'])
         if tokens.total:
-            return key, Record(when, model_id(model), tokens, origin, when, bool(msg.get('stop_reason')))
+            # The portal writes Antigravity (agy) chats in Claude's layout, marked with version "agy": that spending is Google's.
+            provider = 'gemini' if row.get('version') == 'agy' else 'claude'
+            return key, Record(when, model_id(model), tokens, origin, when, bool(msg.get('stop_reason')), provider)
     except (ValueError, KeyError, TypeError, OSError, OverflowError):
         pass
     return None
@@ -81,6 +87,48 @@ def _read_tail(path, entry, sid):
                 entry['offset'] += len(raw)
     except OSError:
         pass
+
+
+def cache_path():
+    return Path(os.environ.get('PORTAL_USAGE_CACHE', str(config.HOME / '.local/state/agent-portal/usage-cache.json')))
+
+
+def _load_cache():
+    """The journals of a month take gigabytes and the numbers in them a few megabytes: keep the numbers, so a restart reads only new lines."""
+    if _disk['loaded']:
+        return
+    _disk['loaded'] = True
+    try:
+        data = json.loads(cache_path().read_text())
+        if data['version'] != CACHE_VERSION or data['history'] != str(config.HISTORY_DIR):
+            return
+        for path, item in data['files'].items():
+            recs = {key: Record(row[0], row[1], Tokens(*row[2]), *row[3:]) for key, row in item['recs'].items()}
+            _files.setdefault(path, {'identity': tuple(item['identity']), 'offset': item['offset'], 'size': item['size'], 'mtime': item['mtime'], 'recs': recs})
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        _files.clear()
+        log.warning('usage cache ignored')
+
+
+def _save_cache():
+    if not _disk['dirty'] or time.monotonic() - _disk['saved'] < CACHE_EVERY and _disk['saved']:
+        return
+    _disk.update(saved=time.monotonic(), dirty=False)
+    files = {path: {'identity': e['identity'], 'offset': e['offset'], 'size': e['size'], 'mtime': e['mtime'],
+                    'recs': {key: (r.when, r.model, r.tokens, r.sid, r.latest, r.final, r.provider) for key, r in e['recs'].items()}}
+             for path, e in _files.items()}
+    target = cache_path()
+    temp = target.with_name('.tmp-' + target.name)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            stream.write(json.dumps({'version': CACHE_VERSION, 'history': str(config.HISTORY_DIR), 'files': files}, separators=(',', ':')))
+        os.replace(temp, target)
+    except OSError:
+        log.warning('usage cache could not be saved')
 
 
 def general_path():
@@ -117,7 +165,7 @@ def general_replies(now):
                 except (ValueError, KeyError, TypeError):
                     continue
                 if now - KEEP <= when <= now:
-                    out.append((GENERAL_ID, when, model, api_cost(model, tokens), tokens))
+                    out.append((GENERAL_ID, when, model, api_cost(model, tokens), tokens, 'claude'))
     except OSError:
         pass
     return out
@@ -127,6 +175,7 @@ def records(now):
     """Every reply of the kept period, once per message id."""
     records = {}
     with _lock:
+        _load_cache()
         seen = set()
         for sid, path, st in HistoryIndex(config.HISTORY_DIR).transcripts(subagents=True):
             if now - st.st_mtime > KEEP:
@@ -139,6 +188,7 @@ def records(now):
                 entry = _files[path] = {'identity': identity, 'offset': 0, 'recs': {}}
             if st.st_size > entry['offset']:
                 _read_tail(path, entry, sid)
+                _disk['dirty'] = True
             entry.update(size=st.st_size, mtime=st.st_mtime_ns)
             for key, rec in entry['recs'].items():
                 if rec.latest >= now - KEEP:
@@ -146,6 +196,8 @@ def records(now):
                     records[key] = old.merge(rec) if old else rec
         for path in _files.keys() - seen:
             del _files[path]
+            _disk['dirty'] = True
+        _save_cache()
     return records
 
 
@@ -154,7 +206,7 @@ def collect(now=None):
     found = records(now)
     owners = {r.sid for r in found.values()}
     owners = {sid: ownership.recorded(sid) or users.primary_id() for sid in owners}
-    replies = [(owners[r.sid], r.when, r.model, api_cost(r.model, r.tokens), r.tokens) for r in found.values() if now-KEEP <= r.when <= now]
+    replies = [(owners[r.sid], r.when, r.model, api_cost(r.model, r.tokens), r.tokens, r.provider) for r in found.values() if now-KEEP <= r.when <= now]
     return replies + general_replies(now)
 
 
@@ -186,9 +238,10 @@ def _by_cost(slots):
     return sorted(slots.items(), key=lambda kv: (-kv[1].cost, kv[0]))
 
 
-def build(limits, now=None, replies=None):
+def build(limits, now=None, replies=None, provider='claude'):
     now = time.time() if now is None else now
     replies = collect(now) if replies is None else replies
+    replies = [r[:5] for r in replies if (r[5] if len(r) > 5 else 'claude') == provider]
     names, me = users.directory(), users.uid()
     colour = {uid: i for i, uid in enumerate(sorted({r[0] for r in replies} | {me}))}
     limits = limits or {}
@@ -232,10 +285,21 @@ def _snapshot():
         return now, _result['data'], _result['observed']
 
 
-def stats(limits):
+def gemini_limits(rows):
+    """agy's Gemini quota rows ("Gemini · 5h", "Gemini · Weekly") as limit rows of the same shape as Claude's."""
+    out = []
+    for row in rows or ():
+        if isinstance(row, dict) and row.get('group') == 'gemini' and row.get('window') in ('5h', 'Weekly'):
+            out.append({'label': row['window'], 'used': row.get('used'), 'resets_at': row.get('resets_at'), 'expired': row.get('expired', False)})
+    return {'rows': out}
+
+
+def stats(limits, google_rows=None):
     now, replies, observed = _snapshot()
     result = build(limits, now, replies)
     result['updated'] = observed
+    gemini = build(gemini_limits(google_rows), now, replies, 'gemini')
+    result['gemini'] = {'windows': gemini['windows']}
     return result
 
 
@@ -250,14 +314,15 @@ def series(now=None, replies=None):
     ids = sorted({r[0] for r in replies} | {me})
     colour = {uid: i for i, uid in enumerate(ids)}
     cells = defaultdict(Totals)
-    for uid, when, model, price, tokens in replies:
+    for uid, when, model, price, tokens, *rest in replies:
         if now - KEEP <= when <= now:
-            cells[(int(when // HOUR) * HOUR, uid, model_id(model))].add(tokens, price)
+            cells[(int(when // HOUR) * HOUR, uid, model_id(model), rest[0] if rest else 'claude')].add(tokens, price)
     people = [dict(id=uid, me=uid == me, colour=colour[uid],
                    name='General' if uid == GENERAL_ID else names.get(uid) or ('owner' if uid == users.DEFAULT_ID else 'user ' + uid[-4:]))
               for uid in ids if any(key[1] == uid for key in cells) or uid == me]
-    buckets = [dict(t=t, id=uid, model=mid, label=model_label(mid), tokens=c.tokens.total, usd=c.cost if c.tokens.total > c.unpriced else None)
-               for (t, uid, mid), c in sorted(cells.items())]
+    buckets = [dict(t=t, id=uid, model=mid, label=model_label(mid), provider=provider, tokens=c.tokens.total,
+                    usd=c.cost if c.tokens.total > c.unpriced else None)
+               for (t, uid, mid, provider), c in sorted(cells.items())]
     return {'ok': True, 'hour': HOUR, 'from': now - KEEP, 'now': now, 'people': people, 'buckets': buckets, 'estimate': True}
 
 

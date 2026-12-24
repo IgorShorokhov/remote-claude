@@ -14,11 +14,10 @@ DOMAIN=""
 PROXY="none"
 
 # Разделы: yes или no. Code Web есть всегда. Готовые наборы:
-#   минимум   PROMPTS SKILLS INSTRUCTIONS
+#   минимум   SKILLS INSTRUCTIONS
 #   обычный   минимум + CONSOLE MEMORY ACCESS (так сейчас)
 #   всё       обычный + DEVICES API_AGENT VOICE
 FEATURE_CONSOLE="yes"  # Console: терминал сервера в браузере (только владелец); цена: ничего
-FEATURE_PROMPTS="yes"  # Prompts: сохранённые промпты; цена: ничего
 FEATURE_SKILLS="yes"  # Skills: общие скиллы Claude, редактор; цена: ничего
 FEATURE_INSTRUCTIONS="yes"  # System instructions: свои инструкции для Claude у каждого аккаунта; цена: ничего
 FEATURE_MEMORY="yes"  # Memory: память о пользователе; ночью обновляется моделью Haiku; цена: немного лимита подписки

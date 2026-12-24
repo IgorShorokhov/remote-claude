@@ -1,12 +1,12 @@
-# Запуск в контейнерах
+# Running in containers
 
-- Состав: `portal` (сайт), `host` (процессы Claude Code чатов), `caddy` (роли), `auth` (вход Google), `front` (HTTPS), `education` (раздел edu)
-- Нужны: Docker с compose, домен с A-записью, Google OAuth Client ID и secret
+- Parts: `portal` (the site), `host` (Claude Code chat processes), `caddy` (roles), `auth` (Google sign-in), `front` (HTTPS), `education` (the edu section)
+- Needed: Docker with compose, a domain with an A record, a Google OAuth Client ID and secret
 
-## Новый сервер
+## New server
 
 ```
-git clone <этот репозиторий> remote-claude && cd remote-claude/deploy
+git clone <this repository> remote-claude && cd remote-claude/deploy
 cp env.example .env
 openssl rand -base64 32 | tr '+/' '-_'
 nano .env
@@ -14,22 +14,22 @@ docker compose up -d --build
 docker compose exec host claude
 ```
 
-- вывод `openssl` вставить в `COOKIE_SECRET`
-- в Google Cloud redirect URI: `https://ДОМЕН/oauth2/callback`
-- последняя команда нужна один раз: внутри `/login`, вход в Claude
-- раздел edu: положить его код в `../education` и добавить в `.env` строку `COMPOSE_PROFILES=tls,education`
+- put the `openssl` output into `COOKIE_SECRET`
+- redirect URI in Google Cloud: `https://DOMAIN/oauth2/callback`
+- the last command is needed once: type `/login` inside and sign in to Claude
+- edu section: put its code in `../education` and add `COMPOSE_PROFILES=tls,education` to `.env`
 
-## Обновление
+## Updating
 
-- `./update.sh` - берет новый код и пересобирает
-- с готовыми образами из CI: в `.env` задать `PORTAL_IMAGE` и `CADDY_IMAGE` (`ghcr.io/...`)
+- `./update.sh` takes the new code and rebuilds
+- with ready images from CI: set `PORTAL_IMAGE` and `CADDY_IMAGE` (`ghcr.io/...`) in `.env`
 
-## Доступ
+## Access
 
-- список людей: `/etc/agent-system/roles.txt` в томе `config`, строка `почта user id`
-- caddy и вход подхватывают изменения сами за 15 секунд
+- the list of people is `/etc/agent-system/roles.txt` in the `config` volume, one line per person: `email user id`
+- caddy and the sign-in service pick up changes by themselves within 15 seconds
 
-## Чего в контейнерах нет
+## Not available in containers
 
-- VPS browser, Computers, VPN, Syncthing, голосовой ввод, Rustvy · OpenCode
-- страница Access (правка списка людей из сайта)
+- VPS browser, Computers, VPN, Syncthing, voice input, Rustvy · OpenCode
+- the Access page (editing the list of people from the site)

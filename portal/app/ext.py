@@ -11,7 +11,6 @@ Everything after the cookie is the normal portal, for the same whitelisted accou
 import base64
 import hashlib
 import hmac
-import html
 import json
 import os
 import re
@@ -24,7 +23,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import config, ownership
@@ -35,6 +34,7 @@ COOKIE = "portal_ext"
 PENDING_TTL = 600
 PENDING_MAX = 20
 TICKET_TTL = 60
+FILE_TICKET_TTL = 600
 TICKET_MAX = 200
 TOKEN_TTL = 90 * 86400
 COOKIE_TTL = 30 * 86400
@@ -255,6 +255,23 @@ class Grants:
             self.tickets[digest(value)] = {"tid": tid, "exp": now + TICKET_TTL}
             return value
 
+    def file_ticket(self, make) -> str:
+        """A short-lived link to one file for an app that has no sign-in of its own: make() returns the Response. It may be used again until it expires, so a broken download can be repeated."""
+        now = time.time()
+        with self.lock:
+            self.sweep(now)
+            if len(self.tickets) >= TICKET_MAX:
+                raise HTTPException(429, "Too many tickets")
+            value = b64(secrets.token_bytes(32))
+            self.tickets[digest(value)] = {"make": make, "exp": now + FILE_TICKET_TTL}
+            return value
+
+    def file(self, ticket: str):
+        with self.lock:
+            self.sweep(time.time())
+            row = self.tickets.get(digest(ticket))
+        return row["make"]() if row and "make" in row else None
+
     def redeem(self, ticket: str):
         now = time.time()
         with self.lock:
@@ -337,14 +354,11 @@ class ContextIn(BaseModel):
     host: str = Field(default="", max_length=60)
 
 
-def page(title: str, body: str, script: str = "") -> HTMLResponse:
-    text = (
-        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{html.escape(title)}</title>"
-        '<script src="/static/claude-look.js"></script><link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/claude-look.css"><link rel="stylesheet" href="/static/ext-authorize.css"></head>'
-        f'<body><main class="ext-card">{body}</main>{script}</body></html>'
-    )
-    return HTMLResponse(text, headers={"Cache-Control": "no-store"})
+def web_index(dist: Path | None = None) -> Response:
+    index = (dist or config.WEB_DIST_DIR) / "index.html"
+    if not index.is_file():
+        return Response("The portal app is not built.", status_code=503, media_type="text/plain; charset=utf-8")
+    return FileResponse(index, media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
 
 
 DEFAULT_LABELS = {"vscode": "VS Code", "browser": "Chrome", "pc": "Computer", "app": "Mac app"}
@@ -384,42 +398,16 @@ def build_router() -> APIRouter:
         return grants.poll(body.device_code)
 
     @r.get("/ext/authorize")
-    async def authorize(request: Request, code: str = ""):
-        info = request.scope["portal"]
+    async def authorize(request: Request, code: str = "", format: str = ""):
+        if format != "json":
+            return web_index()
         wanted = code.strip().upper()
         row = grants.by_user_code(wanted) if CODE_RE.fullmatch(wanted) else None
-        heading = {"pc": "Connect computer", "browser": "Connect Chrome", "app": "Sign in to the app"}.get((row or {}).get("kind"), "Sign in to VS Code")
-        if row is None:
-            body = ('<h1>Sign in to VS Code</h1><p>Enter the code shown in VS Code.</p>'
-                    '<input id="ext-code" maxlength="9" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false">'
-                    '<button id="ext-go" class="btn primary" type="button">Continue</button>')
-        elif row.get("kind") == "pc":
-            body = (f'<h1>Let Claude work on this computer</h1><p>This lets Claude, signed in as <strong>{html.escape(info["email"])}</strong>, '
-                    f'run commands and read, create, change and delete files on <strong>{html.escape(row["label"])}</strong>, with the rights of the '
-                    f'user who started the agent there.</p>'
-                    f'<p class="ext-code">{html.escape(wanted)}</p>'
-                    f'<p class="muted">Approve only if the same code is shown in the installer you just ran. You can pause Claude on that computer '
-                    f'or disconnect it here at any time.</p>'
-                    f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
-        elif row.get("kind") == "app":
-            body = (f'<h1>Sign in to the app</h1><p>This signs <strong>{html.escape(row["label"])}</strong> in to the portal as '
-                    f'<strong>{html.escape(info["email"])}</strong>, with the same access as signing in in a browser.</p>'
-                    f'<p class="ext-code">{html.escape(wanted)}</p>'
-                    f'<p class="muted">Approve only if the same code is shown in the app you have just opened. You can sign it out later in Computers.</p>'
-                    f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
-        elif row.get("kind") == "browser":
-            body = (f'<h1>Let Claude control Chrome</h1><p>This lets Claude, signed in as <strong>{html.escape(info["email"])}</strong>, '
-                    f'open, read and click pages in <strong>{html.escape(row["label"])}</strong>, including sites where you are signed in.</p>'
-                    f'<p class="ext-code">{html.escape(wanted)}</p>'
-                    f'<p class="muted">Approve only if the same code is shown in the extension you just opened. You can pause or sign out in the extension at any time.</p>'
-                    f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
-        else:
-            body = (f'<h1>Sign in to VS Code</h1><p>This gives <strong>{html.escape(row["label"])}</strong> access to Claude Code as '
-                    f'<strong>{html.escape(info["email"])}</strong>.</p><p class="ext-code">{html.escape(wanted)}</p>'
-                    f'<p class="muted">Approve only if the same code is shown in VS Code.</p>'
-                    f'<button id="ext-approve" class="btn primary" type="button" data-code="{html.escape(wanted)}">Approve</button>')
-        body += '<p id="ext-status" class="muted" role="status"></p>'
-        return page(heading, body, '<script src="/static/ext-authorize.js"></script>')
+        info = {"email": request.scope["portal"]["email"], "code": wanted if row else "", "found": row is not None}
+        if row is not None:
+            info["kind"] = row.get("kind") or "vscode"
+            info["label"] = row["label"]
+        return JSONResponse(info, headers={"Cache-Control": "no-store"})
 
     @r.post("/ext/approve")
     async def approve(request: Request, body: ApproveIn):
@@ -441,6 +429,9 @@ def build_router() -> APIRouter:
 
     @r.get("/ext/enter")
     async def enter(ticket: str = ""):
+        found = grants.file(ticket) if SECRET_RE.fullmatch(ticket) else None
+        if found is not None:
+            return found
         tid = grants.redeem(ticket) if SECRET_RE.fullmatch(ticket) else None
         row = tokens.row(tid) if tid is not None else None
         if row is None:
@@ -492,6 +483,18 @@ def build_router() -> APIRouter:
 
 def context_path(sid: str) -> Path:
     return context_directory() / (sid + ".json")
+
+
+def context_note(sid: str) -> str:
+    """What hook_command prints, for an agent that has no such hook (Antigravity)."""
+    try:
+        found = json.loads(context_path(sid).read_text(encoding="utf-8"))
+        if time.time() - found["at"] < CONTEXT_TTL:
+            return ("The user has VS Code open on their computer with: " + ", ".join(f["path"] for f in found["folders"])
+                    + ". Treat it as the project they mean.")
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return ""
 
 
 def hook_command() -> str:

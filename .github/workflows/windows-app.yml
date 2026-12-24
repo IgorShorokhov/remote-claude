@@ -55,7 +55,7 @@ jobs:
             /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Net.Http.dll /r:System.Web.Extensions.dll `
             ("/r:" + (Join-Path $wv 'Microsoft.Web.WebView2.Core.dll')) `
             ("/r:" + (Join-Path $wv 'Microsoft.Web.WebView2.WinForms.dll')) `
-            portal/app/win_app/Program.cs
+            portal/app/win_app/Program.cs portal/app/win_app/Browser.cs
           if ($LASTEXITCODE -ne 0) { throw "RemoteClaude.exe compile failed: $LASTEXITCODE" }
 
           & $csc /nologo /optimize+ /warnaserror+ /target:exe `

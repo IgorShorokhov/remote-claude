@@ -96,7 +96,7 @@ EOTS
   fi
 
   out=$(cat <<'EOT' | sed -e "s|@LISTEN@|$LISTEN|g" -e "s|@AUTH@|$AUTH|g" -e "s|@ROLES@|$ROLES|g" \
-      -e "s|@PORTAL@|$PORTAL|g" -e "s|@KASM_ADMIN@|$KASM_ADMIN|g" -e "s|@KASM_CHAT@|$KASM_CHAT|g" \
+      -e "s|@PORTAL@|$PORTAL|g" -e "s|@KASM_ADMIN@|$KASM_ADMIN|g" \
       -e "s|@ADMIN@|$ADMIN|g" -e "s|@EDUCATION@|${EDUCATION:-127.0.0.1:8091}|g"
 {
 	auto_https off
@@ -131,11 +131,14 @@ EOTS
 	@notview expression `!(path_regexp('^/api/chats/[^/]+/(?:outbox|attachments)/[^/]+$') && {http.request.uri.query.view} == '1')`
 	header @notview {
 		defer
-		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-t3WeZ9yWu7eTPW2YlzW8RLKpokXlv2T+DmXtl+pUYD0='; img-src 'self' data:; font-src 'self'; connect-src 'self' wss://{args[0]}; frame-src 'self'; frame-ancestors 'self' vscode-webview: vscode-file:; object-src 'none'; base-uri 'none'"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' 'sha256-t3WeZ9yWu7eTPW2YlzW8RLKpokXlv2T+DmXtl+pUYD0='; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' wss://{args[0]}; frame-src 'self'; frame-ancestors 'self' vscode-webview: vscode-file:; object-src 'none'; base-uri 'none'"
 	}
 	encode zstd gzip
 	request_header -Cookie
-	reverse_proxy @PORTAL@
+	reverse_proxy @PORTAL@ {
+		lb_try_duration 10s
+		lb_try_interval 250ms
+	}
 }
 
 (portal_site) {
@@ -190,6 +193,8 @@ EOTS
 			}
 		}
 
+		import /etc/caddy/sites/public/*.caddy
+
 		@ext_public path /ext/device /ext/poll /ext/ticket /ext/revoke /ext/enter /ext/bridge /.well-known/assetlinks.json
 		handle @ext_public {
 			import portal_proxy {args[0]}
@@ -201,6 +206,8 @@ EOTS
 				@oauth_cookie not header_regexp Cookie (?:^|;\s*)portal_ext=
 				route @ext_cookie {
 					reverse_proxy @PORTAL@ {
+						lb_try_duration 10s
+						lb_try_interval 250ms
 						method GET
 						rewrite /ext/verify
 						header_up X-Ext-Internal 1
@@ -263,6 +270,8 @@ EOTS
 				@role_any vars_regexp {portal_role} ^(admin|user)$
 				@role_admin vars {portal_role} admin
 
+				import /etc/caddy/sites/login/*.caddy
+
 				handle /education {
 					handle @role_any {
 						redir * /education/ 302
@@ -287,63 +296,6 @@ EOTS
 						}
 						reverse_proxy @EDUCATION@ {
 							header_down -Server
-						}
-					}
-					respond "forbidden" 403
-				}
-
-				handle_path /desktop/chat/* {
-					handle @role_any {
-						# The owner can close the Chat section for an account on the Access page (decision 229): the portal answers 204 or 403.
-						forward_auth @PORTAL@ {
-							uri /api/access/gate/chat
-							header_up -Upgrade
-							header_up -Connection
-							header_up -Cookie
-							header_up -Authorization
-						}
-						request_header Authorization {env.KASM_CHAT_BASIC}
-						request_header -Cookie
-						header {
-							defer
-							Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' data: blob: wss://{args[0]}; frame-ancestors 'self' https://{args[0]}; object-src 'none'; base-uri 'none'"
-						}
-						reverse_proxy @KASM_CHAT@ {
-							header_down -WWW-Authenticate
-							header_down -X-Frame-Options
-							header_down -Frame-Options
-							header_down -Content-Security-Policy
-							header_down -Cross-Origin-Embedder-Policy
-							header_down -Cross-Origin-Opener-Policy
-							header_down -Cross-Origin-Resource-Policy
-						}
-					}
-					respond "forbidden" 403
-				}
-
-				handle_path /desktop/admin/* {
-					handle @role_any {
-						forward_auth @PORTAL@ {
-							uri /api/access/gate/browser
-							header_up -Upgrade
-							header_up -Connection
-							header_up -Cookie
-							header_up -Authorization
-						}
-						request_header Authorization {env.KASM_ADMIN_BASIC}
-						request_header -Cookie
-						header {
-							defer
-							Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' data: blob: wss://{args[0]}; frame-ancestors 'self' https://{args[0]}; object-src 'none'; base-uri 'none'"
-						}
-						reverse_proxy @KASM_ADMIN@ {
-							header_down -WWW-Authenticate
-							header_down -X-Frame-Options
-							header_down -Frame-Options
-							header_down -Content-Security-Policy
-							header_down -Cross-Origin-Embedder-Policy
-							header_down -Cross-Origin-Opener-Policy
-							header_down -Cross-Origin-Resource-Policy
 						}
 					}
 					respond "forbidden" 403
@@ -389,7 +341,7 @@ EOTS
 					vars {portal_role} user
 					# Keep in step with security.allowed_roles: a section a user account gets in the portal needs its paths here too,
 					# or the tab shows up and every request behind it answers 403 before the portal sees it (test_caddy_user_paths.py).
-					path /api/models /api/usage /api/usage/stats /api/usage/series /api/sessions /api/sessions/* /api/chats /api/chats/* /api/history /api/history/* /api/personal/* /api/prompts /api/prompts/* /api/prefs /api/prefs/* /api/speech /api/uploads /api/uploads/* /api/dirs /api/term/* /api/presence /api/devices /api/devices/* /api/skills /api/skills/* /api/rustvy /api/rustvy/* /api/rustvy-opencode /api/rustvy-opencode/* /api/vpn /api/backup /api/backup/* /api/backup-opencode /api/backup-opencode/* /api/consoles /api/pc /api/pc/* /api/sync /api/sync/*
+					path /api/models /api/usage /api/usage/stats /api/usage/series /api/sessions /api/sessions/* /api/chats /api/chats/* /api/history /api/history/* /api/personal/* /api/prompts/* /api/prefs /api/prefs/* /api/speech /api/uploads /api/uploads/* /api/dirs /api/term/* /api/presence /api/devices /api/devices/* /api/skills /api/skills/* /api/rustvy /api/rustvy/* /api/rustvy-opencode /api/rustvy-opencode/* /api/vpn /api/backup /api/backup/* /api/backup-opencode /api/backup-opencode/* /api/consoles /api/pc /api/pc/* /api/sync /api/sync/*
 				}
 
 				@portal_ext_sso {
@@ -422,7 +374,10 @@ EOTS
 http://:@LISTEN@ {
 	bind 127.0.0.1
 @ACCESSLOG@
-	import portal_site {env.PORTAL_HOST} @AUTH@
+	import /etc/caddy/sites/root/*.caddy
+	handle {
+		import portal_site {env.PORTAL_HOST} @AUTH@
+	}
 }
 
 @TS_SITE_BLOCK@
@@ -530,14 +485,6 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        if name == "portal" and self.path.split("?")[0] in ("/api/access/gate/chat", "/api/access/gate/browser"):
-            leaked = any(self.headers.get(k) for k in ("Upgrade", "Authorization", "Cookie"))
-            who = self.headers.get("X-Forwarded-Email") or ""
-            role = self.headers.get("X-Portal-Role") or ""
-            self.send_response(500 if leaked or role not in ("admin", "user") else 403 if who == "closed@test.invalid" else 204)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
         if name == "portal" and self.path.split("?")[0] == "/oauth2/callback":
             self.send_response(302)
             self.send_header("Set-Cookie", "__Host-oauth2=SECRETSETCOOKIEVALUE; Path=/; Secure")
@@ -561,7 +508,7 @@ class H(BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do_PATCH = handle_any
 ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 EOT
-  for spec in portal:18081 kasm-admin:18444 kasm-chat:18445; do
+  for spec in portal:18081 kasm-admin:18444; do
     python3 -I "$T/stub.py" "${spec%%:*}" "${spec##*:}" &
     pids="$pids $!"
   done
@@ -570,14 +517,13 @@ EOT
 map {http.request.header.X-Forwarded-Email} {portal_role} {
 	~(?i)^admin@test\.invalid$ admin
 	~(?i)^user@test\.invalid$ user
-	~(?i)^closed@test\.invalid$ user
 	default none
 }
 EOT
   LOGBLOCK=$(logblock "$T/access.log") LISTEN=18080 AUTH=127.0.0.1:18081 ROLES=$T/roles.caddy PORTAL=127.0.0.1:18081 \
-    KASM_ADMIN=127.0.0.1:18444 KASM_CHAT=127.0.0.1:18445 ADMIN=off caddyfile > "$T/Caddyfile"
+    KASM_ADMIN=127.0.0.1:18444 ADMIN=off caddyfile > "$T/Caddyfile"
   XDG_CONFIG_HOME=$T/cfg XDG_DATA_HOME=$T/data HOME=$T \
-    PORTAL_HOST=portal.test.invalid KASM_ADMIN_BASIC="Basic test-admin" KASM_CHAT_BASIC="Basic test-chat" \
+    PORTAL_HOST=portal.test.invalid KASM_ADMIN_BASIC="Basic test-admin" \
     "$CADDY_BIN" run --config "$T/Caddyfile" --adapter caddyfile >"$T/caddy.log" 2>&1 &
   pids="$pids $!"
 
@@ -624,17 +570,15 @@ EOT
   check 302 "без входа /" none GET /
   check 302 "без входа /api/me" none GET /api/me
   check 302 "без входа /api/devices" none GET /api/devices
-  check 302 "без входа экран админа" none GET /desktop/admin/
-  check 302 "без входа экран чата" none GET /desktop/chat/
+  check 302 "без входа экран VPS" none GET /desktop/ubuntu/
   check 200 "oauth2 доступен без входа" none GET /oauth2/sign_in
   for who in other; do
     check 403 "без роли /" $who GET /
     check 403 "без роли /api/me" $who GET /api/me
-    check 403 "без роли экран чата" $who GET /desktop/chat/
-    check 403 "без роли экран админа" $who GET /desktop/admin/
+    check 403 "без роли экран VPS" $who GET /desktop/ubuntu/
   done
   check 200 "user /" user GET /
-  check 200 "user /static" user GET /static/app.js
+  check 200 "user /static/sw.js" user GET /static/sw.js
   # The React build lives under /app/ (index.html at the site root loads /app/assets/*): every file of it must reach the portal.
   check 200 "user /app/" user GET /app/
   check 200 "user /app/assets" user GET /app/assets/index-test.js
@@ -681,29 +625,20 @@ EOT
   check 403 "user двойной слеш /api/ubuntu/status" user GET //api/ubuntu/status
   check 403 "user обход через .." user GET /api/sessions/../ubuntu/status
   check 200 "user POST /api/presence" user POST /api/presence -H "Origin: $OK"
-  check 200 "user экран чата" user GET /desktop/chat/
-  check 200 "user экран чата, глубокий путь" user GET /desktop/chat/websockify
+  check 403 "user снятый экран чата" user GET /desktop/chat/
+  check 403 "admin снятый экран чата" admin GET /desktop/chat/
+  check 403 "admin прежний адрес браузера" admin GET /desktop/admin/
   check 403 "user экран Ubuntu" user GET /desktop/ubuntu/
-  check 403 "закрытый раздел Chat: экран чата" closed GET /desktop/chat/
-  check 403 "закрытый раздел Browser: экран браузера" closed GET /desktop/admin/
-  check 403 "закрытый раздел Chat: глубокий путь" closed GET /desktop/chat/vnc.html
-  check 403 "закрытый раздел Chat: WebSocket со своим Origin" closed GET /desktop/chat/websockify -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: $OK"
-  deny_body "закрытый раздел Chat получил экран" 'kasm-chat'
-  check 200 "закрытый раздел Chat: остальной портал" closed GET /api/me
-  check 200 "открытый Chat: WebSocket экрана со своим Origin" user GET /desktop/chat/websockify -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: $OK" -H "Authorization: Basic cHdu" -H "Cookie: a=b"
-  expect_body "открытый Chat: экран получил пароль Caddy" '"Authorization": "Basic test-chat"'
   check 403 "user экран Ubuntu, глубокий путь" user GET /desktop/ubuntu/websockify
   check 403 "user прочее" user GET /evil
   check 403 "user двойной слеш" user GET //api/term
-  check 403 "user обход через .." user GET /desktop/chat/%2e%2e/ubuntu/
+  check 403 "user обход через .." user GET /desktop/x/%2e%2e/ubuntu/
   deny_body "user получил экран Ubuntu через .." 'kasm-admin'
-  check 403 "user обход через ..%2f" user GET "/desktop/chat/..%2fubuntu/"
+  check 403 "user обход через ..%2f" user GET "/desktop/x/..%2fubuntu/"
   deny_body "user получил экран Ubuntu через ..%2f" 'kasm-admin'
   check 200 "admin /" admin GET /
   check 200 "admin /api/me" admin GET /api/me
   check 200 "admin /api/term" admin GET /api/term
-  check 200 "admin экран чата" admin GET /desktop/chat/
-  check 200 "admin экран админа" admin GET /desktop/admin/
   check 200 "admin экран Ubuntu" admin GET /desktop/ubuntu/
   check 403 "admin прочее" admin GET /evil
   check 403 "admin корень /desktop/" admin GET /desktop/
@@ -715,8 +650,8 @@ EOT
   check 403 "admin WebSocket чужой Origin" admin GET /api/term -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: https://evil.invalid"
   check 403 "admin WebSocket без Origin" admin GET /api/term -H "Upgrade: WebSocket" -H "Connection: Upgrade"
   check 200 "admin WebSocket свой Origin" admin GET /api/term -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: $OK"
-  check 403 "admin WebSocket экран с чужим Origin" admin GET /desktop/admin/websockify -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: https://evil.invalid"
-  check 403 "user WebSocket чата с чужим Origin" user GET /desktop/chat/websockify -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: https://evil.invalid"
+  check 403 "admin WebSocket экран с чужим Origin" admin GET /desktop/ubuntu/websockify -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: https://evil.invalid"
+  check 200 "admin WebSocket экрана со своим Origin" admin GET /desktop/ubuntu/websockify -H "Upgrade: websocket" -H "Connection: Upgrade" -H "Origin: $OK"
 
   check 200 "user в другом регистре: /api/me" none GET /api/me -H "X-Test-Email: User@Test.INVALID"
   check 403 "user в другом регистре: /api/ubuntu" none GET /api/ubuntu/status -H "X-Test-Email: USER@test.invalid"
@@ -736,17 +671,15 @@ EOT
   deny_body "до портала дошёл Authorization клиента" 'cHdu'
   deny_body "до портала дошла кука" '"Cookie": "a=b"'
   deny_body "до портала дошёл X-Auth-Request-User" '"X-Auth-Request-User": "admin"'
-  check 200 "заголовки до экрана чата" user GET /desktop/chat/ -H "Authorization: Basic cHdu" -H "Cookie: a=b"
-  expect_body "Caddy не подставил пароль экрана чата" '"Authorization": "Basic test-chat"'
+  check 200 "заголовки до экрана VPS" admin GET /desktop/ubuntu/ -H "Authorization: Basic cHdu" -H "Cookie: a=b"
+  expect_body "Caddy не подставил пароль экрана VPS" '"Authorization": "Basic test-admin"'
   deny_body "до экрана дошла кука" '"Cookie": "a=b"'
-  check 200 "заголовки до экрана админа" admin GET /desktop/admin/ -H "Authorization: Basic cHdu"
-  expect_body "Caddy не подставил пароль экрана админа" '"Authorization": "Basic test-admin"'
 
-  out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/desktop/admin/")
+  out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/desktop/ubuntu/")
   total=$((total+1)); echo "$out" | grep -qi '^www-authenticate' && { fails=$((fails+1)); echo "ОШИБКА: WWW-Authenticate дошёл до браузера"; }
   out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/")
   total=$((total+1)); echo "$out" | grep -qi '^set-cookie:' && { fails=$((fails+1)); echo "ОШИБКА: Set-Cookie из проверки входа дошёл до браузера (передача кук отключена)"; }
-  for dsk in admin chat; do
+  for dsk in ubuntu; do
     out=$(curl -s -D - -o /dev/null -H "X-Test-Email: admin@test.invalid" "$B/desktop/$dsk/vnc.html?autoconnect=1&path=desktop/$dsk/websockify")
     total=$((total+1)); echo "$out" | grep -q '^HTTP/1.1 200' || { fails=$((fails+1)); echo "ОШИБКА: /desktop/$dsk/vnc.html с параметрами не 200"; }
     total=$((total+1)); echo "$out" | grep -qiE '^(x-frame-options|cross-origin-embedder-policy|cross-origin-opener-policy):' && { fails=$((fails+1)); echo "ОШИБКА: /desktop/$dsk отдаёт X-Frame-Options или COEP/COOP"; }
@@ -754,9 +687,9 @@ EOT
     total=$((total+1)); echo "$out" | grep -i '^content-security-policy:' | grep -qi "frame-ancestors 'self' https://portal.test.invalid" || { fails=$((fails+1)); echo "ОШИБКА: у /desktop/$dsk нет frame-ancestors 'self' и адреса портала"; }
     total=$((total+1)); echo "$out" | grep -i '^content-security-policy:' | grep -qi "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'" || { fails=$((fails+1)); echo "ОШИБКА: у /desktop/$dsk нет script-src для встроенных обработчиков KasmVNC"; }
   done
-  out=$(curl -s -i -H "Sec-Fetch-Dest: iframe" "$B/desktop/admin/vnc.html")
+  out=$(curl -s -i -H "Sec-Fetch-Dest: iframe" "$B/desktop/ubuntu/vnc.html")
   total=$((total+1)); { echo "$out" | head -1 | grep -q ' 401' && echo "$out" | grep -q 'portal-auth-expired' && ! echo "$out" | grep -q 'top.location'; } || { fails=$((fails+1)); echo "ОШИБКА: iframe без входа должен получить страницу 401 с postMessage и без навигации top"; }
-  out=$(curl -s -i -H "Sec-Fetch-Dest: script" "$B/desktop/admin/assets/x.js")
+  out=$(curl -s -i -H "Sec-Fetch-Dest: script" "$B/desktop/ubuntu/assets/x.js")
   total=$((total+1)); { echo "$out" | head -1 | grep -q ' 401' && echo "$out" | grep -qi 'application/json'; } || { fails=$((fails+1)); echo "ОШИБКА: подзапрос (script) без входа должен получить 401 JSON, а не редирект"; }
   out=$(curl -s -i -H "Sec-Fetch-Dest: empty" "$B/api/me")
   total=$((total+1)); { echo "$out" | head -1 | grep -q ' 401' && echo "$out" | grep -q 'unauthorized'; } || { fails=$((fails+1)); echo "ОШИБКА: fetch /api/me без входа должен получить 401 JSON"; }
@@ -778,7 +711,7 @@ EOT
   expect_body "почта сессии расширения до портала" '"X-Forwarded-Email": "admin@test.invalid"'
   deny_body "кука расширения дошла до портала" 'portal_ext'
   check 200 "кука расширения: страница" none GET / -H "Cookie: portal_ext=good"
-  check 200 "кука расширения: экран чата" none GET /desktop/chat/ -H "Cookie: portal_ext=good"
+  check 200 "кука расширения: экран VPS" none GET /desktop/ubuntu/ -H "Cookie: portal_ext=good"
   check 403 "кука расширения user: /api/ubuntu/status" none GET /api/ubuntu/status -H "Cookie: portal_ext=gooduser"
   check 200 "кука расширения user: /api/chats" none GET /api/chats -H "Cookie: portal_ext=gooduser"
   check 403 "кука расширения без Origin: запись" none POST /api/chats -H "Cookie: portal_ext=good"
@@ -957,7 +890,10 @@ Unattended-Upgrade::Origins-Pattern {
 };
 EOT
 
-install -d -m 755 /etc/caddy
+install -d -m 755 /etc/caddy /etc/caddy/sites/public /etc/caddy/sites/login /etc/caddy/sites/root
+for d in public login root; do
+  [ -e /etc/caddy/sites/$d/_empty.caddy ] || echo '# пустой файл, чтобы import всегда находил хотя бы один файл' > /etc/caddy/sites/$d/_empty.caddy
+done
 
 CD=$(mktemp -d)
 chmod 700 "$CD"
@@ -969,7 +905,36 @@ if [ ! -e "$ACCESSOFF" ]; then
 fi
 LISTEN=8080 AUTH=127.0.0.1:4180 TS_LISTEN=${TS_HOST:+8082} TS_AUTH=${TS_HOST:+127.0.0.1:4181} \
   ROLES=/etc/caddy/roles.caddy PORTAL=unix//run/agent-portal/portal.sock \
-  KASM_ADMIN=127.0.0.1:8444 KASM_CHAT=127.0.0.1:8445 ADMIN=unix//run/caddy/admin.sock caddyfile > "$CF"
+  KASM_ADMIN=127.0.0.1:8444 ADMIN=unix//run/caddy/admin.sock caddyfile > "$CF"
+# Адрес, который есть в работающем Caddyfile и которого нет в новом, пропал бы молча. Свои сайты живут файлами в
+# /etc/caddy/sites/{public,login,root}, а не строками в Caddyfile. Убрать адрес намеренно: CADDY_DROP_PATHS=1.
+paths_of() {
+  PORTAL_HOST=$HOST PORTAL_TS_HOST=${TS_HOST:-} "$CADDY_BIN" adapt --config "$1" --adapter caddyfile 2>/dev/null | python3 -I -c '
+import json, sys
+found = set()
+def walk(node):
+    if isinstance(node, dict):
+        for match in node.get("match") or []:
+            found.update(match.get("path") or [] if isinstance(match, dict) else [])
+        node = list(node.values())
+    if isinstance(node, list):
+        for item in node:
+            walk(item)
+walk(json.load(sys.stdin))
+print("\n".join(sorted(found)))'
+}
+if [ -f /etc/caddy/Caddyfile ] && [ -x "$CADDY_BIN" ] && [ "${CADDY_DROP_PATHS:-}" != 1 ]; then
+  if ! paths_of /etc/caddy/Caddyfile > "$CD/paths.live" 2>/dev/null; then
+    echo "работающий Caddyfile не читается, адреса сравнить не с чем" >&2
+    : > "$CD/paths.live"
+  fi
+  paths_of "$CF" > "$CD/paths.new"
+  lost=$(comm -23 "$CD/paths.live" "$CD/paths.new")
+  if [ -n "$lost" ]; then
+    echo "новый Caddyfile потерял бы адреса работающего, ничего не меняю:" $lost >&2
+    exit 1
+  fi
+fi
 # Keep the working file: if the new one fails validation below, it is put back, so a later restart of Caddy still starts.
 [ -f /etc/caddy/Caddyfile ] && cp -p /etc/caddy/Caddyfile "$CD/Caddyfile.prev"
 put /etc/caddy/Caddyfile 644 root:root < "$CF"
@@ -1018,7 +983,6 @@ ExecStart=
 ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile
 EnvironmentFile=/etc/agent-system/portal.env
 EnvironmentFile=-/etc/agent-system/secrets/kasmvnc-admin.env
-EnvironmentFile=-/etc/agent-system/secrets/kasmvnc-chat.env
 SupplementaryGroups=agent-portal
 RuntimeDirectory=caddy
 RuntimeDirectoryMode=0755
@@ -1078,8 +1042,9 @@ systemctl is-active --quiet caddy || { echo "caddy не запустился" >&
 # Only the portal's caddy.service counts: a second Caddy (agent-front on a server with its own domain) listens on its own ports.
 cpid=$(systemctl show caddy --property=MainPID --value)
 listen=$(ss -ltnpH | grep "pid=$cpid," | awk '{print $4}' | sort | tr '\n' ' ')
-if [ "$listen" != "127.0.0.1:8080 " ]; then
-  echo "caddy слушает не только 127.0.0.1:8080: $listen" >&2
+want="127.0.0.1:8080 ${TS_HOST:+127.0.0.1:8082 }"
+if [ "$listen" != "$want" ]; then
+  echo "caddy слушает не то, что ожидалось ($want): $listen" >&2
   exit 1
 fi
 

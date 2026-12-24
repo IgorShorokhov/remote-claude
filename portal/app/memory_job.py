@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import config, ownership, personal, transcript, usage, usage_stats, users
+from . import config, ownership, personal, providers, transcript, usage, usage_stats, users
 from .history import HistoryIndex, SERVICE_FOLDER
 
 log = logging.getLogger(__name__)
@@ -190,6 +190,8 @@ async def _wait_ready(session: str = SESSION) -> None:
 
 async def ask(prompt: str, session: str = SESSION, folder: Path | None = None, suffix: str = SERVICE_FOLDER) -> str:
     """One answer from a Haiku service session. The memory job and the chat namer differ only in session, folder and history suffix."""
+    if not providers.enabled("claude"):
+        raise ValueError(providers.reason("claude"))
     folder = folder or workdir()
     sid = str(uuid.uuid4())
     prompt_file = folder / "prompt.md"

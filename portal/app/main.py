@@ -1,17 +1,11 @@
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 import contextlib
-import functools
-import hashlib
-import html
-import json
 import re
-from pathlib import Path
 from urllib.parse import parse_qs
 
-from .config import PORTAL_ALT_HOSTS, PORTAL_HOST, ROLES_FILE, STATIC_DIR, USERS_FILE, WEB_DIST_DIR
-from . import accounts, agentctl, agy_chat, browser_bridge, connectors, discipline, education_ai, features, chats, config, devices, ext, identity, limits, memory_job, notify, personal, prefs, presence, prompts, rustvy, rustvy_opencode, skills, speech, ubuntu, usage, users, vpn
+from .config import PORTAL_ALT_HOSTS, PORTAL_HOST, ROLES_FILE, USERS_FILE, WEB_DIST_DIR
+from . import accounts, agentctl, agy_chat, approvals, browser_bridge, chat_queue, commands, connectors, education_ai, features, chats, config, devices, ext, folders, heartbeat, identity, limits, marks, memory_job, notify, persistent, personal, policy, prefs, presence, providers, rustvy, rustvy_opencode, skills, speech, ubuntu, usage, users, vpn
 from .api import build_router
 from .history import HistoryIndex
 from .roles import RolesStore
@@ -40,84 +34,22 @@ class PortalStatic(StaticFiles):
         return response
 
 
-NoCacheStatic = PortalStatic
-_ASSET_RE = re.compile(r'(/static/[A-Za-z0-9_./-]+\.(?:js|css))"')
-VERSIONED = (".js", ".css")
-NOT_PRECACHED = frozenset({"sw.js", "index.html"})
-PRECACHED = (".js", ".css", ".woff2", ".png", ".svg", ".webmanifest")
-
-
-@functools.lru_cache(maxsize=1024)
-def _file_hash(path: str, mtime_ns: int, size: int) -> str:
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:10]
-
-
-def static_files() -> list[Path]:
-    return [p for p in sorted(STATIC_DIR.rglob("*")) if p.is_file() and not _in_web_build(p)]
-
-
-def _in_web_build(path: Path) -> bool:
-    return path.relative_to(STATIC_DIR).parts[:1] == ("app",)
-
-
-def asset_hashes() -> dict[str, str]:
-    out = {}
-    for p in static_files():
-        rel = p.relative_to(STATIC_DIR).as_posix()
-        if p.suffix in VERSIONED and rel not in NOT_PRECACHED:
-            st = p.stat()
-            out[rel] = _file_hash(str(p), st.st_mtime_ns, st.st_size)
-    return out
-
-
-@functools.lru_cache(maxsize=1)
-def asset_version() -> str:
-    h = hashlib.sha256()
-    for p in static_files():
-        if p.suffix in (".js", ".css", ".html"):
-            h.update(str(p.relative_to(STATIC_DIR)).encode())
-            h.update(p.read_bytes())
-    return h.hexdigest()[:12]
-
-
-def render_index() -> bytes:
-    text = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-    v = asset_version()
-    hashes = asset_hashes()
-    used = set()
-
-    def versioned(match):
-        rel = match.group(1)[len("/static/"):]
-        used.add(rel)
-        return f'{match.group(1)}?v={hashes.get(rel, v)}"'
-
-    text = text.replace('<meta name="portal-version" content="dev">', f'<meta name="portal-version" content="{v}">')
-    text = _ASSET_RE.sub(versioned, text)
-    lazy = {rel: h for rel, h in hashes.items() if rel not in used}
-    meta = html.escape(json.dumps(lazy, separators=(",", ":")), quote=True)
-    return text.replace("</head>", f'<meta name="portal-assets" content="{meta}">\n</head>', 1).encode("utf-8")
-
-
-def precache_list() -> list[str]:
-    hashes = asset_hashes()
-    out = []
-    for p in static_files():
-        rel = p.relative_to(STATIC_DIR).as_posix()
-        if rel in NOT_PRECACHED or p.suffix not in PRECACHED:
-            continue
-        out.append(f"/static/{rel}" + (f"?v={hashes[rel]}" if rel in hashes else ""))
-    return out
-
-
-def render_sw() -> bytes:
-    text = (STATIC_DIR / "sw.js").read_text(encoding="utf-8")
-    text = text.replace('"__VERSION__"', json.dumps(asset_version()))
-    return text.replace('"__PRECACHE__"', json.dumps(precache_list(), separators=(",", ":"))).encode("utf-8")
+# Browsers that ran the old portal still have its worker at /static/sw.js; this one wipes its caches and unregisters itself.
+RETIRED_SW = b"""self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    for (const key of await caches.keys()) await caches.delete(key);
+    await self.registration.unregister();
+    for (const client of await self.clients.matchAll({ type: 'window' })) client.navigate(client.url);
+  })());
+});
+"""
 
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    async with presence.lifespan(app), browser_bridge.lifespan(app), usage.lifespan(), agy_chat.usage_lifespan(agentctl.hub), discipline.lifespan(), limits.lifespan():
+    async with heartbeat.lifespan(), presence.lifespan(app), browser_bridge.lifespan(app), usage.lifespan(), agy_chat.usage_lifespan(agentctl.hub), limits.lifespan(), chat_queue.lifespan(), approvals.lifespan():
+        await agentctl.hub.warm()
         yield
 
 
@@ -134,19 +66,25 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
 
     history = HistoryIndex(config.HISTORY_DIR)
     app.include_router(build_router(history))
+    app.include_router(marks.build_router())
+    app.include_router(approvals.build_router())
     app.include_router(chats.build_router(history))
+    app.include_router(chat_queue.build_router())
+    app.include_router(persistent.build_router())
     app.include_router(vpn.build_router())
     app.include_router(ext.build_router())
     app.include_router(browser_bridge.build_router())
     app.include_router(devices.build_router())
-    app.include_router(prompts.build_router())
     app.include_router(skills.build_router())
+    app.include_router(commands.build_router())
     app.include_router(accounts.build_router(store))
+    app.include_router(policy.build_router(store))
     app.include_router(limits.build_router(store))
+    app.include_router(providers.build_router())
     app.include_router(personal.build_router(identity.common, memory_job.status))
     app.include_router(prefs.build_router())
+    app.include_router(folders.build_router())
     app.include_router(notify.build_router())
-    app.include_router(discipline.build_router())
     app.include_router(connectors.build_router())
     app.include_router(speech.build_router())
     from . import backup_agent, backup_opencode
@@ -185,27 +123,16 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
 
     @app.get("/", include_in_schema=False)
     async def index():
-        if (WEB_DIST_DIR / "index.html").is_file():
-            return FileResponse(
-                WEB_DIST_DIR / "index.html",
-                media_type="text/html; charset=utf-8",
-                headers={"Cache-Control": "no-store"},
-            )
-        return Response(
-            render_index(),
-            media_type="text/html; charset=utf-8",
-            headers={"Cache-Control": "no-store"},
-        )
+        return ext.web_index(WEB_DIST_DIR)
 
     @app.get("/static/sw.js", include_in_schema=False)
-    async def service_worker():
+    async def retired_service_worker():
         return Response(
-            render_sw(),
+            RETIRED_SW,
             media_type="text/javascript; charset=utf-8",
             headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
         )
 
-    app.mount("/static", PortalStatic(directory=STATIC_DIR), name="static")
     if (WEB_DIST_DIR / "index.html").is_file():
         app.mount("/app", PortalStatic(directory=WEB_DIST_DIR, html=True), name="web")
     app.add_middleware(

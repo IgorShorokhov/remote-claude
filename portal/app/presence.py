@@ -120,7 +120,7 @@ def controller_tabs(diagnostic=False):
             return {}
         result = {}
         for tab, value in data['tabs'].items():
-            if tab not in ('chat', 'browser') or not isinstance(value, dict) or value.get('state') not in ('running', 'stopped', 'starting', 'unknown'):
+            if tab != 'ubuntu' or not isinstance(value, dict) or value.get('state') not in ('running', 'stopped', 'starting', 'unknown'):
                 return {}
             item = {'state': value['state']}
             if diagnostic:

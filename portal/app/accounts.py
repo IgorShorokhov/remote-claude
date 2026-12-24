@@ -4,8 +4,7 @@ Two levels, kept apart on purpose:
 - Sign-in (the emails oauth2-proxy lets through, their role and account id) lives in /etc/agent-system and only the root helper
   agent-apply-roles changes it. The portal cannot write there (its service is sandboxed), so it leaves one request in its own state
   folder; the root path unit from infra/59-access-bridge.sh hands it to the helper and allows only "add one member" or "remove one member".
-- Sections are the portal's own: a list of sections closed for an account, checked for every request by the auth middleware and,
-  for the shared Chat desktop, by Caddy through /api/access/gate/chat.
+- Sections are the portal's own: a list of sections closed for an account, checked for every request by the auth middleware.
 The owner always has everything; sections that run commands as the server's user stay owner-only and cannot be granted.
 """
 import hashlib
@@ -29,38 +28,31 @@ EMAIL = re.compile(r"[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
 BRIDGE = Path(os.environ.get("PORTAL_ACCESS_BRIDGE", "/usr/local/sbin/agent-access-apply"))
 REQUEST_MAX = 64 * 1024
 LOG_KEEP = 300
-GATE = "/api/access/gate/chat"
-BROWSER_GATE = "/api/access/gate/browser"
 EDUCATION_GATE = "/api/access/gate/education"
 EDUCATION_ROLES = ("student", "teacher")
 
 # id, title, what it gives, menu tabs, API prefixes it guards
 SECTIONS = (
-    ("code", "Claude Code", "Chats with Claude Code, files, voice input, chat history", ("code", "history"),
+    ("code", "Claude Code", "Chats with Claude Code, files, voice input", ("code",),
      ("/api/chats", "/api/sessions", "/api/models", "/api/uploads", "/api/dirs", "/api/history", "/api/usage", "/api/term", "/api/speech")),
-    ("prompts", "Prompts", "Own saved prompts", ("prompts",), ("/api/prompts",)),
     ("skills", "Skills", "Reads the shared skills", ("skills",), ("/api/skills",)),
     ("instructions", "Instructions", "Own system instructions for Claude", ("instructions",), ("/api/personal/instructions",)),
     ("memory", "Memory", "What Claude remembers about the account", ("memory",), ("/api/personal/memory",)),
     ("devices", "Computers", "Connects own computer and Chrome to Claude", ("devices",), ("/api/devices",)),
-    ("chat", "Chat desktop", "The shared remote desktop with Claude's chat", ("chat",), (GATE,)),
     ("rustvy", "Rustvy · OpenCode", "Both chat engines through the paid API, on the owner's Rustvy key", ("rustvy", "rustvy-opencode"), ("/api/rustvy", "/api/rustvy-opencode")),
     ("vpn", "VPN", "The server's VPN for Happ: subscription and setup steps", ("vpn",), ("/api/vpn",)),
     ("education", "Education", "Student and teacher portal at /education", (), (EDUCATION_GATE,)),
-    ("browser", "Browser", "The server's Chrome remote desktop", ("browser",), (BROWSER_GATE,)),
     ("backup", "API Agent", "Backup API agent chats and commands", ("backup",), ("/api/backup", "/api/backup-opencode")),
     ("console", "Console", "Terminal shell sessions on the server", (), ("/api/consoles",)),
-    ("pc", "PC", "Access to the owner's PC files", ("pc",), ("/api/pc",)),
-    ("sync", "Sync", "File synchronization status and controls", ("sync",), ("/api/sync",)),
 )
-DEFAULT_CLOSED = frozenset({"browser", "backup", "console", "pc", "sync"})
+DEFAULT_CLOSED = frozenset({"backup", "console"})
 OWNER_ONLY = (
-    ("ubuntu", "Ubuntu Server", "direct Ubuntu shell and desktop for server debugging"),
+    ("ubuntu", "VPS screen", "the server's desktop with its Chrome, and a shell"),
     ("access", "Access", "this page"),
 )
 GRANTABLE = tuple(s[0] for s in SECTIONS)
 TAB_SECTION = {tab: s[0] for s in SECTIONS for tab in s[3]}
-_lock = threading.Lock()
+_lock = threading.RLock()
 _cache = {"stamp": None, "off": {}}
 _edu_cache = {"stamp": None, "accounts": {}}
 
@@ -159,7 +151,7 @@ def _overrides() -> dict[str, tuple[set[str], set[str]]]:
     path = folder() / "sections.json"
     try:
         info = path.stat()
-        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+        stamp = (str(path), info.st_mtime_ns, info.st_size, info.st_ino)
     except OSError:
         _cache["stamp"], _cache["off"] = None, {}
         return {}
@@ -178,12 +170,77 @@ def _overrides() -> dict[str, tuple[set[str], set[str]]]:
     return _cache["off"]
 
 
+def default_closed() -> set[str]:
+    from . import policy
+    sections = policy.saved_default_sections()
+    if sections is None:
+        return set(DEFAULT_CLOSED)
+    return {sid for sid in GRANTABLE if not sections.get(sid, sid not in DEFAULT_CLOSED)}
+
+
+def section_overrides(email: str) -> dict[str, bool]:
+    normalized = email.strip().lower()
+    if normalized == owner():
+        return {}
+    base = default_closed()
+    off_set, on_set = _overrides().get(normalized, (set(), set()))
+    out = {sid: False for sid in sorted(off_set) if sid not in base}
+    for sid in sorted(on_set):
+        if sid in base:
+            out[sid] = True
+    return out
+
+
+def store_sections(email: str, wanted: dict[str, bool]) -> set[str]:
+    unknown = [s for s in wanted if s not in GRANTABLE]
+    if unknown:
+        raise HTTPException(400, f"Section {unknown[0]} cannot be granted")
+    normalized = email.strip().lower()
+    base = default_closed()
+    with _lock:
+        path = folder() / "sections.json"
+        data = read_json(path, {})
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+            data = {"accounts": {}}
+        cur = data["accounts"].get(normalized, {})
+        off = set(cur.get("off", [])) if isinstance(cur, dict) else set()
+        on = set(cur.get("on", [])) if isinstance(cur, dict) else set()
+        for sid, enabled in wanted.items():
+            if sid in base:
+                (on.add if enabled else on.discard)(sid)
+                off.discard(sid)
+            else:
+                (off.discard if enabled else off.add)(sid)
+                on.discard(sid)
+        if off or on:
+            data["accounts"][normalized] = {"off": sorted(off), "on": sorted(on)}
+        else:
+            data["accounts"].pop(normalized, None)
+        write_json(path, data)
+        _cache["stamp"] = None
+        return (base - on) | off
+
+
+def reset_sections(email: str) -> bool:
+    normalized = email.strip().lower()
+    with _lock:
+        path = folder() / "sections.json"
+        data = read_json(path, {})
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+            return False
+        if data["accounts"].pop(normalized, None) is None:
+            return False
+        write_json(path, data)
+        _cache["stamp"] = None
+        return True
+
+
 def closed_for(email: str) -> set[str]:
     normalized = email.strip().lower()
     if normalized == owner():
         return set()
     off_set, on_set = _overrides().get(normalized, (set(), set()))
-    return (set(DEFAULT_CLOSED) - on_set) | off_set
+    return (default_closed() - on_set) | off_set
 
 
 def closed() -> dict[str, list[str]]:
@@ -267,6 +324,11 @@ class Sections(BaseModel):
     sections: dict[str, bool]
 
 
+class Switches(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    switches: dict[str, bool]
+
+
 class EducationUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     role: Literal["student", "teacher"] | None = None
@@ -307,32 +369,14 @@ def build_router(roles) -> APIRouter:
         if change and change.get("kind") == "add" and all(a["email"] != change.get("email") for a in accounts):
             accounts.append(entry(change["email"], "user", None, closed_for(change["email"]), change))
         accounts.sort(key=lambda a: (not a["owner"], a["email"]))
+        base_closed = default_closed()
         return {"accounts": accounts,
-                "sections": [{"id": s[0], "title": s[1], "about": s[2], "default_open": s[0] not in DEFAULT_CLOSED} for s in SECTIONS if s[0] == "code" or features.on(s[0])],
+                "sections": [{"id": s[0], "title": s[1], "about": s[2], "default_open": s[0] not in base_closed} for s in SECTIONS if s[0] == "code" or features.on(s[0])],
+                "switches": [{"id": s[0], "title": s[1], "about": s[2], "on": s[0] not in features.switched_off()}
+                             for name in features.SWITCHABLE for s in SECTIONS if s[0] == name and name in features.installed()],
                 "owner_only": [{"id": s[0], "title": s[1], "about": s[2]} for s in OWNER_ONLY if features.on(s[0])],
                 "bridge": {"installed": BRIDGE.exists(), "pending": waiting, "result": read_json(folder() / "result.json", None)},
                 "log": journal()}
-
-    def store(email: str, wanted: dict[str, bool]) -> set[str]:
-        unknown = [s for s in wanted if s not in GRANTABLE]
-        if unknown:
-            raise HTTPException(400, f"Section {unknown[0]} cannot be granted")
-        data = read_json(folder() / "sections.json", {})
-        if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
-            data = {"accounts": {}}
-        cur = data["accounts"].get(email, {})
-        off = set(cur.get("off", [])) if isinstance(cur, dict) else set()
-        on = set(cur.get("on", [])) if isinstance(cur, dict) else set()
-        for sid, enabled in wanted.items():
-            if sid in DEFAULT_CLOSED:
-                (on.add if enabled else on.discard)(sid)
-                off.discard(sid)
-            else:
-                (off.discard if enabled else off.add)(sid)
-                on.discard(sid)
-        data["accounts"][email] = {"off": sorted(off), "on": sorted(on)}
-        write_json(folder() / "sections.json", data)
-        return (set(DEFAULT_CLOSED) - on) | off
 
     def submit(by: str, kind: str, email: str, rows: list[list[str]]) -> dict:
         if pending():
@@ -367,15 +411,6 @@ def build_router(roles) -> APIRouter:
         _edu_cache["stamp"] = None
         return education_profile(email)
 
-    @router.get("/gate/chat", status_code=204)
-    def gate():
-        # Caddy asks here before it serves the Chat desktop; a closed section has already been refused by the middleware.
-        return Response(status_code=204)
-
-    @router.get("/gate/browser", status_code=204)
-    def browser_gate():
-        return Response(status_code=204)
-
     @router.get("/gate/education", status_code=204)
     def education_gate(request: Request):
         email = actor(request)
@@ -388,6 +423,22 @@ def build_router(roles) -> APIRouter:
                 "X-Education-Name": quote(prof["name"], safe=""),
             },
         )
+
+    @router.put("/switches")
+    def change_switches(body: Switches, request: Request):
+        unknown = [s for s in body.switches if s not in features.SWITCHABLE or s not in features.installed()]
+        if unknown:
+            raise HTTPException(400, f"Section {unknown[0]} has no switch")
+        with _lock:
+            off = set(features.switched_off())
+            for name, wanted in body.switches.items():
+                (off.discard if wanted else off.add)(name)
+            folder()
+            write_json(features.switches_file(), {"off": sorted(off)})
+        titles = {s[0]: s[1] for s in SECTIONS}
+        for name, wanted in body.switches.items():
+            note(actor(request), "everyone", f"{'switched on' if wanted else 'switched off'} {titles[name]}")
+        return view()
 
     @router.put("/{email}/education")
     def change_education(email: str, body: EducationUpdate, request: Request):
@@ -422,7 +473,7 @@ def build_router(roles) -> APIRouter:
             known = [r[0] for r in roster(roles.path)]
             if email not in known and not (waiting and waiting["change"]["email"] == email):
                 raise HTTPException(404, "No such account")
-            off = store(email, body.sections)
+            off = store_sections(email, body.sections)
             note(actor(request), email, describe(body.sections))
         return {"email": email, "sections": {s: s not in off for s in GRANTABLE}}
 
@@ -439,10 +490,11 @@ def build_router(roles) -> APIRouter:
             if member_id(email) in ids:
                 raise HTTPException(409, "This account id is already taken")
             request_ = submit(actor(request), "add", email, rows + [[email, "user", member_id(email)]])
-            store(email, {s: body.sections.get(s, s not in DEFAULT_CLOSED) for s in GRANTABLE})
+            base_closed = default_closed()
+            store_sections(email, {s: body.sections.get(s, s not in base_closed) for s in GRANTABLE})
             if body.education is not None and (body.education.role is not None or body.education.name is not None):
                 store_education(email, body.education.role, body.education.name)
-            shut = [s for s in GRANTABLE if not body.sections.get(s, s not in DEFAULT_CLOSED)]
+            shut = [s for s in GRANTABLE if not body.sections.get(s, s not in base_closed)]
             note(actor(request), email, "sign-in requested" + (" without " + ", ".join(shut) if shut else " with every section"))
         return {"request": request_["id"]}
 
@@ -471,9 +523,9 @@ def build_router(roles) -> APIRouter:
             (folder() / "request.json").unlink(missing_ok=True)
             email = waiting["change"]["email"]
             if waiting["change"]["kind"] == "add" and email not in [r[0] for r in roster(roles.path)]:
-                data = read_json(folder() / "sections.json", {})
-                if isinstance(data, dict) and isinstance(data.get("accounts"), dict) and data["accounts"].pop(email, None) is not None:
-                    write_json(folder() / "sections.json", data)
+                reset_sections(email)
+                from . import policy
+                policy.remove_user_override(email)
                 edu = read_json(folder() / "education.json", {})
                 if isinstance(edu, dict) and isinstance(edu.get("accounts"), dict) and edu["accounts"].pop(email, None) is not None:
                     write_json(folder() / "education.json", edu)

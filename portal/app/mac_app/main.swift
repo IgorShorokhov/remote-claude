@@ -78,12 +78,106 @@ final class Session {
     }
 }
 
+@discardableResult
+func runTool(_ path: String, _ arguments: [String]) -> Bool {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: path)
+    task.arguments = arguments
+    guard (try? task.run()) != nil else { return false }
+    task.waitUntilExit()
+    return task.terminationStatus == 0
+}
+
+enum Grant: String, CaseIterable {
+    case control, folders, screen, disk
+
+    var title: String {
+        switch self {
+        case .control: return "Mouse and keyboard"
+        case .folders: return "Desktop, Documents and Downloads"
+        case .screen: return "Screen"
+        case .disk: return "All other files (optional)"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .control: return "Accessibility: Claude can click, type and find buttons by name."
+        case .folders: return "Claude can open and change files in these folders when you ask."
+        case .screen: return "Screen Recording: Claude can see what is on the screen. macOS may ask to reopen the app."
+        case .disk: return "Full Disk Access: Mail, Messages, backups and other protected folders."
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .control: return "cursorarrow.click"
+        case .folders: return "folder"
+        case .screen: return "display"
+        case .disk: return "internaldrive"
+        }
+    }
+
+    var pane: String {
+        switch self {
+        case .control: return "Privacy_Accessibility"
+        case .folders: return "Privacy_FilesAndFolders"
+        case .screen: return "Privacy_ScreenCapture"
+        case .disk: return "Privacy_AllFiles"
+        }
+    }
+
+    var services: [String] {
+        switch self {
+        case .control: return ["Accessibility"]
+        case .folders: return ["SystemPolicyDesktopFolder", "SystemPolicyDocumentsFolder", "SystemPolicyDownloadsFolder"]
+        case .screen: return ["ScreenCapture"]
+        case .disk: return ["SystemPolicyAllFiles"]
+        }
+    }
+
+    static let needed: [Grant] = [.control, .folders, .screen]
+
+    var asked: Bool {
+        get { UserDefaults.standard.bool(forKey: "asked." + rawValue) }
+        nonmutating set { UserDefaults.standard.set(newValue, forKey: "asked." + rawValue) }
+    }
+
+    func openPane() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) { NSWorkspace.shared.open(url) }
+    }
+}
+
+let elementsTool = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/rc-elements")
+
+// A fresh helper process answers, because macOS keeps its first answer for the life of a process.
+func readAccess(done: @escaping (Set<Grant>) -> Void) {
+    let folders = Grant.folders.asked
+    DispatchQueue.global(qos: .userInitiated).async {
+        let task = Process()
+        task.executableURL = elementsTool
+        task.arguments = ["--access"] + (folders ? ["--folders"] : [])
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        var given = Set<Grant>()
+        if (try? task.run()) != nil {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            let answer = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            for grant in Grant.allCases where answer[grant.rawValue] as? Bool == true { given.insert(grant) }
+            if given.contains(.disk) { given.insert(.folders) }
+        }
+        DispatchQueue.main.async { done(given) }
+    }
+}
+
 final class Agent {
     private let folder = support.appendingPathComponent("ClaudePortal")
     private let python = URL(fileURLWithPath: "/usr/bin/python3")
     private let legacy = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/app.claude-portal.agent.plist")
     private var process: Process?
     private var pairing: Process?
+    private let oldLauncher = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Claude Portal.app")
 
     var script: URL { folder.appendingPathComponent("portal_agent.py") }
     var enabled: Bool {
@@ -119,7 +213,8 @@ final class Agent {
         task.arguments = [script.path] + arguments
         var environment = ProcessInfo.processInfo.environment
         environment["PYTHONUNBUFFERED"] = "1"
-        environment["REMOTE_CLAUDE_ELEMENTS"] = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/rc-elements").path
+        environment["REMOTE_CLAUDE_HOSTED"] = "1"
+        environment["REMOTE_CLAUDE_ELEMENTS"] = elementsTool.path
         task.environment = environment
         return task
     }
@@ -131,20 +226,26 @@ final class Agent {
 
     private func retireLegacy() {
         guard FileManager.default.fileExists(atPath: legacy.path) else { return }
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        task.arguments = ["unload", legacy.path]
-        try? task.run()
-        task.waitUntilExit()
+        runTool("/bin/launchctl", ["unload", legacy.path])
         try? FileManager.default.removeItem(at: legacy)
+        if Bundle(url: oldLauncher)?.bundleIdentifier == "app.claude-portal.settings" { try? FileManager.default.removeItem(at: oldLauncher) }
     }
 
-    func enable(approve: @escaping (URL) -> Void, ready: @escaping () -> Void) {
+    // The separate agent that used to run on this Mac was already allowed by its user: the app takes its place with the same connection.
+    func adopt() -> Bool {
+        guard !enabled, paired, FileManager.default.fileExists(atPath: legacy.path) else { return false }
+        enabled = true
+        retireLegacy()
+        return true
+    }
+
+    func enable(approve: @escaping (URL) -> Void, ready: @escaping () -> Void, failed: @escaping () -> Void) {
         enabled = true
         retireLegacy()
         installScript()
         if paired {
             start()
+            ready()
             return
         }
         let task = make(["pair", "--portal", portal.absoluteString, "--no-browser", "--label", "Mac " + (Host.current().localizedName ?? "")])
@@ -165,19 +266,24 @@ final class Agent {
                 if finished.terminationStatus == 0 {
                     self?.start()
                     ready()
-                } else {
+                } else if self?.enabled == true {
                     self?.enabled = false
+                    failed()
                 }
             }
         }
         pairing = task
-        try? task.run()
+        do { try task.run() } catch {
+            pairing = nil
+            enabled = false
+            failed()
+        }
     }
 
     func start() {
         guard enabled, process == nil, paired else { return }
         installScript()
-        let task = make(["run"])
+        let task = make(["run", "--wait-lock"])
         task.terminationHandler = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
                 guard let self, self.process === task else { return }
@@ -202,11 +308,279 @@ final class Agent {
     }
 }
 
+final class Permissions: NSObject, NSWindowDelegate {
+    private var window: NSWindow?
+    private var rows: [Grant: (mark: NSImageView, button: NSButton)] = [:]
+    private let summary = NSTextField(wrappingLabelWithString: "")
+    private let login = NSButton(checkboxWithTitle: "Open at login, so that Claude can always reach this Mac", target: nil, action: nil)
+    private var timer: Timer?
+    private var checking = false
+    private var finished = false
+    private var current: Grant?
+
+    var later: Bool {
+        get { UserDefaults.standard.bool(forKey: "permissionsLater") }
+        set { UserDefaults.standard.set(newValue, forKey: "permissionsLater") }
+    }
+
+    func show() {
+        later = false
+        finished = false
+        current = nil
+        if window == nil { window = make() }
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.check() }
+        check()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        timer?.invalidate()
+        timer = nil
+        later = !finished
+    }
+
+    private func check() {
+        guard !checking else { return }
+        checking = true
+        readAccess { [weak self] given in
+            guard let self else { return }
+            self.checking = false
+            guard self.timer != nil else { return }
+            self.draw(given)
+        }
+    }
+
+    private func draw(_ given: Set<Grant>) {
+        for (grant, row) in rows {
+            row.mark.isHidden = !given.contains(grant)
+            row.button.isHidden = given.contains(grant)
+        }
+        let missing = Grant.needed.filter { !given.contains($0) }
+        // The question about folders is answered by now: a refusal there must not hold back the next one.
+        let next = missing.first { $0 != .folders || !$0.asked } ?? missing.first
+        if let next {
+            summary.stringValue = next.asked ? "Waiting for “\(next.title)”. If no question is on the screen, press Allow and switch on Remote Claude in the list." : "macOS asks about each of these once."
+            if current != next {
+                current = next
+                if !next.asked { ask(next) }
+            }
+        } else {
+            summary.stringValue = "Everything is allowed. Claude can work on this Mac."
+            if !finished {
+                finished = true
+                window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    private func ask(_ grant: Grant) {
+        let first = !grant.asked
+        grant.asked = true
+        switch grant {
+        case .control:
+            if first {
+                _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+            } else {
+                grant.openPane()
+            }
+        case .screen:
+            if first {
+                _ = CGRequestScreenCaptureAccess()
+            } else {
+                grant.openPane()
+            }
+        case .folders:
+            if first {
+                check()
+            } else {
+                grant.openPane()
+            }
+        case .disk:
+            grant.openPane()
+        }
+    }
+
+    @objc private func press(_ sender: NSButton) {
+        let grant = Grant.allCases[sender.tag]
+        current = grant
+        ask(grant)
+    }
+
+    @objc private func toggleLogin() {
+        setLogin(login.state == .on)
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    @objc private func close() { window?.close() }
+
+    private func make() -> NSWindow {
+        let heading = NSTextField(labelWithString: "Let Claude use this Mac")
+        heading.font = .systemFont(ofSize: 20, weight: .semibold)
+        let intro = NSTextField(wrappingLabelWithString: "macOS wants your answer for each of these. The app asks one after another; you only press Allow or flip the switch it shows.")
+        let stack = NSStackView(views: [heading, intro])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 14
+        stack.edgeInsets = NSEdgeInsets(top: 24, left: 24, bottom: 20, right: 24)
+        for (index, grant) in Grant.allCases.enumerated() { stack.addArrangedSubview(row(grant, tag: index)) }
+        login.target = self
+        login.action = #selector(toggleLogin)
+        summary.textColor = .secondaryLabelColor
+        let done = NSButton(title: "Close", target: self, action: #selector(close))
+        done.keyEquivalent = "\r"
+        for view in [login, summary, done] as [NSView] { stack.addArrangedSubview(view) }
+        for label in [intro, summary] {
+            label.preferredMaxLayoutWidth = 472
+            label.widthAnchor.constraint(equalToConstant: 472).isActive = true
+        }
+        summary.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
+        let made = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 480), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        made.title = "Remote Claude"
+        made.isReleasedWhenClosed = false
+        made.contentView = stack
+        made.setContentSize(stack.fittingSize)
+        made.center()
+        made.delegate = self
+        return made
+    }
+
+    private func row(_ grant: Grant, tag: Int) -> NSView {
+        let icon = NSImageView()
+        icon.image = NSImage(systemSymbolName: grant.symbol, accessibilityDescription: nil)
+        icon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+        icon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        let title = NSTextField(labelWithString: grant.title)
+        title.font = .systemFont(ofSize: 13, weight: .semibold)
+        let detail = NSTextField(wrappingLabelWithString: grant.detail)
+        detail.font = .systemFont(ofSize: 12)
+        detail.textColor = .secondaryLabelColor
+        detail.preferredMaxLayoutWidth = 330
+        detail.widthAnchor.constraint(equalToConstant: 330).isActive = true
+        let texts = NSStackView(views: [title, detail])
+        texts.orientation = .vertical
+        texts.alignment = .leading
+        texts.spacing = 2
+        let button = NSButton(title: "Allow", target: self, action: #selector(press(_:)))
+        button.tag = tag
+        button.setAccessibilityLabel("Allow: " + grant.title)
+        let mark = NSImageView()
+        mark.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Allowed")
+        mark.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 18, weight: .regular)
+        mark.contentTintColor = .systemGreen
+        mark.isHidden = true
+        let end = NSStackView(views: [button, mark])
+        end.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        rows[grant] = (mark, button)
+        let line = NSStackView(views: [icon, texts, end])
+        line.alignment = .centerY
+        line.spacing = 14
+        return line
+    }
+}
+
+@discardableResult
+func setLogin(_ on: Bool) -> String? {
+    do {
+        if on {
+            try SMAppService.mainApp.register()
+        } else {
+            try SMAppService.mainApp.unregister()
+        }
+        return nil
+    } catch {
+        return error.localizedDescription
+    }
+}
+
+let build = Bundle.main.object(forInfoDictionaryKey: "PortalBuild") as? String ?? ""
+
+final class Updater {
+    private var busy = false
+
+    func start(ticket: String, tell: @escaping (_ state: String, _ text: String) -> Void) {
+        guard !busy, var parts = URLComponents(url: portal.appendingPathComponent("ext/enter"), resolvingAgainstBaseURL: false) else { return }
+        parts.queryItems = [URLQueryItem(name: "ticket", value: ticket)]
+        guard let url = parts.url else { return }
+        busy = true
+        tell("working", "")
+        URLSession.shared.dataTask(with: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)) { data, response, _ in
+            DispatchQueue.main.async {
+                guard (response as? HTTPURLResponse)?.statusCode == 200, let data, data.starts(with: Data("#!/bin/sh\n# Remote Claude for Mac".utf8)) else {
+                    self.busy = false
+                    return tell("failed", "The new version did not download. Check the network and try again.")
+                }
+                self.run(data, tell: tell)
+            }
+        }.resume()
+    }
+
+    private func run(_ script: Data, tell: @escaping (String, String) -> Void) {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("RemoteClaudeUpdate-" + UUID().uuidString)
+        let file = folder.appendingPathComponent("setup.sh")
+        let log = folder.appendingPathComponent("log.txt")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try script.write(to: file)
+        } catch {
+            busy = false
+            return tell("failed", error.localizedDescription)
+        }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", "sh \"$1\" >\"$2\" 2>&1; code=$?; [ $code -ne 0 ] || rm -rf \"$3\"; exit $code", "update", file.path, log.path, folder.path]
+        var environment = ProcessInfo.processInfo.environment
+        environment["REMOTE_CLAUDE_APP"] = Bundle.main.bundlePath
+        task.environment = environment
+        task.terminationHandler = { finished in
+            let lines = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let reason = lines.last { $0.contains("error:") || $0.contains("Install Apple") } ?? lines.last ?? "The build stopped."
+            try? FileManager.default.removeItem(at: folder)
+            DispatchQueue.main.async {
+                self.busy = false
+                // The installer closes this app before it opens the new one. Still here after a success means it did not.
+                finished.terminationStatus == 0 ? self.reopen() : tell("failed", String(reason.prefix(300)))
+            }
+        }
+        do { try task.run() } catch {
+            busy = false
+            tell("failed", error.localizedDescription)
+        }
+    }
+
+    private func reopen() {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; open \"$2\"", "reopen", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath]
+        if (try? task.run()) != nil { NSApp.terminate(nil) }
+    }
+}
+
+final class Relay: NSObject, WKScriptMessageHandler {
+    private let take: ([String: Any]) -> Void
+
+    init(_ take: @escaping ([String: Any]) -> Void) { self.take = take }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, origin.host == portal.host, origin.`protocol` == portal.scheme, let body = message.body as? [String: Any] else { return }
+        take(body)
+    }
+}
+
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UNUserNotificationCenterDelegate {
+    private let updater = Updater()
+    private var stopping: DispatchSourceSignal?
+    private var fingers: Any?
     private let session = Session()
     private let agent = Agent()
+    private let access = Permissions()
     private var window: NSWindow!
     private var web: WKWebView!
+    private var browser: Browser!
     private var status: NSStatusItem!
     private var polling: Timer?
     private var signing: Timer?
@@ -219,15 +593,24 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = WKWebViewConfiguration()
-        configuration.applicationNameForUserAgent = "RemoteClaudeMac"
+        configuration.applicationNameForUserAgent = "RemoteClaudeMac/" + (build.isEmpty ? "local" : build)
+        configuration.userContentController.add(Relay { [weak self] in self?.handle($0) }, name: "app")
         configuration.preferences.isElementFullscreenEnabled = true
+        configuration.userContentController.addUserScript(WKUserScript(source: "window.portalBrowser = 1", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         web = WKWebView(frame: .zero, configuration: configuration)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = false
+        web.allowsMagnification = true
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 800), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Remote Claude"
-        window.contentView = web
+        let stage = NSView(frame: NSRect(x: 0, y: 0, width: 1200, height: 800))
+        web.frame = stage.bounds
+        web.autoresizingMask = [.width, .height]
+        stage.addSubview(web)
+        window.contentView = stage
+        browser = Browser(window: window, main: web, downloads: self) { Relay($0) }
+        stage.addSubview(browser.panel)
         window.isReleasedWhenClosed = false
         window.center()
         window.setFrameAutosaveName("main")
@@ -241,14 +624,104 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "Waiting for Claude")
         polling = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.checkNotice() }
-        show()
+        if !startedAtLogin { show() }
         choosePortal { [weak self] _, _ in self?.enter() }
         watching = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.verify() }
         network.pathUpdateHandler = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.verify() }
         }
         network.start(queue: .global())
+        if agent.adopt() { setLogin(true) }
         agent.start()
+        fingers = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            if event.type == .keyDown { return event.window === self.window && self.browser.key(event) ? nil : event }
+            if self.overBrowser(event) { return event }
+            if event.phase == .began { self.tellFingers(true) }
+            if event.phase == .ended || event.phase == .cancelled { self.tellFingers(false) }
+            return event
+        }
+        signal(SIGTERM, SIG_IGN)
+        stopping = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        stopping?.setEventHandler { NSApp.terminate(nil) }
+        stopping?.resume()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.afterUpdate() }
+    }
+
+    // A page sees only a stream of scroll steps; when the fingers touch and leave the trackpad is known here.
+    private func tellFingers(_ down: Bool) {
+        guard window.isKeyWindow, onPortal else { return }
+        web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('portal-fingers', {detail: \(down)}))", completionHandler: nil)
+    }
+
+    // A swipe that began over the browser belongs to the page in it, the portal hears nothing of it.
+    private var swipeInBrowser = false
+    private func overBrowser(_ event: NSEvent) -> Bool {
+        if event.phase == .began || event.phase == .mayBegin || (event.phase == [] && event.momentumPhase == []) {
+            swipeInBrowser = browser.open && event.window === window && browser.panel.frame.contains(browser.panel.superview?.convert(event.locationInWindow, from: nil) ?? .zero)
+        }
+        return swipeInBrowser
+    }
+
+    private func handle(_ body: [String: Any]) {
+        switch body["do"] as? String {
+        case "browser":
+            browser.take(body)
+        case "tap":
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        case "update":
+            guard let ticket = body["ticket"] as? String else { return }
+            updater.start(ticket: ticket) { [weak self] state, text in
+                self?.web.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('portal-app-update', {detail: {state, text}}))", arguments: ["state": state, "text": text], in: nil, in: .page)
+            }
+        default:
+            break
+        }
+    }
+
+    private var startedAtLogin: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent, event.eventID == AEEventID(kAEOpenApplication) else { return false }
+        return event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
+
+    // The signature stays the same between updates (build.sh), and the permissions with it. When it did change, the old entries
+    // in System Settings look switched on but no longer work, so they are removed and asked for again.
+    private func afterUpdate() {
+        let before = UserDefaults.standard.string(forKey: "build") ?? ""
+        UserDefaults.standard.set(build, forKey: "build")
+        guard agent.enabled else { return }
+        readAccess { [weak self] given in
+            guard let self, Grant.needed.contains(where: { !given.contains($0) }) else { return }
+            if before != build, !given.contains(.control) || !given.contains(.screen), let id = Bundle.main.bundleIdentifier {
+                for grant in Grant.allCases {
+                    for service in grant.services { runTool("/usr/bin/tccutil", ["reset", service, id]) }
+                    grant.asked = false
+                }
+                self.access.later = false
+            }
+            if !self.access.later { self.access.show() }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if agent.enabled, urls.contains(where: { $0.scheme == "remoteclaude" && $0.host == "permissions" }) { access.show() }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if onPortal {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.browser.warm() }
+        }
+        guard onPortal, session.token != nil, !agent.enabled, !UserDefaults.standard.bool(forKey: "offered") else { return }
+        UserDefaults.standard.set(true, forKey: "offered")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            if self?.agent.enabled == false { self?.toggleAgent() }
+        }
+    }
+
+    @objc func checkUpdate() {
+        show()
+        guard onPortal else { return }
+        web.callAsyncJavaScript("window.dispatchEvent(new Event('portal-app-check'))", arguments: [:], in: nil, in: .page)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -341,6 +814,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
         signing?.invalidate()
         if let token = session.token { post("ext/revoke", ["token": token]) { _, _ in } }
         session.clear()
+        browser.clear()
         WKWebsiteDataStore.default().removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast) { [weak self] in self?.enter() }
     }
 
@@ -506,10 +980,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
         add("Let Claude use this Mac", #selector(toggleAgent), checked: agent.enabled)
         if agent.enabled {
             add(agent.paused ? "Resume Claude on this Mac" : "Pause Claude on this Mac", #selector(togglePause))
-            add("Allow screen and keyboard…", #selector(permissions))
+            add("Permissions…", #selector(permissions))
             add("Computer settings…", #selector(settings))
         }
         menu.addItem(.separator())
+        add("Check for updates…", #selector(checkUpdate))
         add("Open at login", #selector(toggleLogin), checked: SMAppService.mainApp.status == .enabled)
         add("Sign out", #selector(signOut))
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
@@ -521,48 +996,63 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
             return
         }
         show()
-        let alert = dialog("Let Claude see the screen, use the mouse and keyboard, run commands and change files on this Mac?", cancel: true)
-        alert.informativeText = "Only your own chats can use it. You can pause or switch it off here at any time."
+        guard session.token != nil else { return signIn() }
+        let alert = NSAlert()
+        alert.messageText = "Let Claude use this Mac?"
+        alert.informativeText = "Claude will be able to see the screen, use the mouse and keyboard, run commands and change files here. Only your own chats can do this. You can pause it or switch it off from the menu bar icon at any time."
+        alert.addButton(withTitle: "Turn On")
+        alert.addButton(withTitle: "Not Now")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        agent.enable(approve: { [weak self] url in self?.web.load(URLRequest(url: url)) }, ready: { [weak self] in
-            self?.enter()
-            self?.permissions()
+        agent.enable(approve: { [weak self] url in self?.approve(url) }, ready: { [weak self] in
+            setLogin(true)
+            if self?.web.url?.path.hasPrefix("/ext/") == true { self?.enter() }
+            self?.access.show()
+        }, failed: { [weak self] in
+            self?.dialog("This Mac could not be connected. Check the network and choose Let Claude use this Mac in the menu bar again.", cancel: false).runModal()
         })
-        if agent.paired { permissions() }
     }
+
+    // The user has just agreed in this app and is signed in here, so the code is approved in place; the page with the button is the way out.
+    private func approve(_ url: URL) {
+        let code = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "code" }?.value ?? ""
+        guard onPortal else { return openPage(url) }
+        let script = "const r = await fetch('/ext/approve', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Portal': '1'}, body: JSON.stringify({code})}); return r.ok"
+        web.callAsyncJavaScript(script, arguments: ["code": code], in: nil, in: .page) { [weak self] result in
+            if case .success(let value) = result, value as? Bool == true { return }
+            self?.openPage(url)
+        }
+    }
+
+    private func openPage(_ url: URL) { web.load(URLRequest(url: url)) }
 
     @objc func togglePause() {
         agent.command([agent.paused ? "resume" : "pause"])
     }
 
-    @objc func permissions() {
-        CGRequestScreenCaptureAccess()
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    }
+    @objc func permissions() { access.show() }
 
     @objc func settings() {
         agent.command(["settings"])
     }
 
     @objc func toggleLogin() {
-        do {
-            if SMAppService.mainApp.status == .enabled {
-                try SMAppService.mainApp.unregister()
-            } else {
-                try SMAppService.mainApp.register()
-            }
-        } catch {
-            dialog(error.localizedDescription, cancel: false).runModal()
-        }
+        if let problem = setLogin(SMAppService.mainApp.status != .enabled) { dialog(problem, cancel: false).runModal() }
+    }
+
+    @objc func toggleBrowser() {
+        show()
+        browser.tellPage(["what": "toggle"])
     }
 
     @objc func reload() {
+        if browser.focused { return browser.reload() }
         if onPortal { web.reload() } else { enter() }
     }
 
-    @objc func bigger() { web.pageZoom = min(2, web.pageZoom + 0.1) }
-    @objc func smaller() { web.pageZoom = max(0.6, web.pageZoom - 0.1) }
-    @objc func normal() { web.pageZoom = 1 }
+    @objc func bigger() { browser.focused ? browser.zoom(0.1) : zoom(web.pageZoom + 0.1) }
+    @objc func smaller() { browser.focused ? browser.zoom(-0.1) : zoom(web.pageZoom - 0.1) }
+    @objc func normal() { browser.focused ? browser.zoom(nil) : zoom(1) }
+    private func zoom(_ value: CGFloat) { web.pageZoom = min(2, max(0.6, value)) }
 
     private func mainMenu() -> NSMenu {
         let bar = NSMenu()
@@ -577,10 +1067,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate, WKNavigationDe
             holder.submenu = inner
             bar.addItem(holder)
         }
-        menu("Remote Claude", [("Hide", #selector(NSApplication.hide(_:)), "h", nil), ("Quit", #selector(NSApplication.terminate(_:)), "q", nil)])
+        menu("Remote Claude", [("Check for Updates…", #selector(checkUpdate), "", self), ("Hide", #selector(NSApplication.hide(_:)), "h", nil), ("Quit", #selector(NSApplication.terminate(_:)), "q", nil)])
         menu("Edit", [("Undo", Selector(("undo:")), "z", nil), ("Redo", Selector(("redo:")), "Z", nil), ("Cut", #selector(NSText.cut(_:)), "x", nil),
                       ("Copy", #selector(NSText.copy(_:)), "c", nil), ("Paste", #selector(NSText.paste(_:)), "v", nil), ("Select All", #selector(NSText.selectAll(_:)), "a", nil)])
-        menu("View", [("Reload", #selector(reload), "r", self), ("Zoom In", #selector(bigger), "+", self), ("Zoom Out", #selector(smaller), "-", self), ("Actual Size", #selector(normal), "0", self)])
+        menu("View", [("Reload", #selector(reload), "r", self), ("Zoom In", #selector(bigger), "+", self), ("Zoom Out", #selector(smaller), "-", self), ("Actual Size", #selector(normal), "0", self), ("Browser", #selector(toggleBrowser), "B", self)])
         menu("Window", [("Close", #selector(NSWindow.performClose(_:)), "w", nil), ("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", nil)])
         return bar
     }

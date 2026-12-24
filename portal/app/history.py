@@ -1,3 +1,4 @@
+import html
 import json
 import os
 import re
@@ -6,7 +7,7 @@ import threading
 from itertools import islice
 from pathlib import Path
 
-from . import ownership
+from . import commands, ownership
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MAX_FILES = 5000
@@ -27,9 +28,45 @@ _PORTAL_MESSAGE_RE = re.compile(r'\n<portal-message-id>([0-9a-f]{8}(?:-[0-9a-f]{
 
 
 def submission(text: str) -> tuple[str, str | None]:
-    text = _PASTED_RE.sub("", text)
+    text = commands.restore(_PASTED_RE.sub("", text))
     match = _PORTAL_MESSAGE_RE.search(text)
     return (text[:match.start()].rstrip("\n"), match[1]) if match else (text, None)
+
+
+# Persistent mode (persistent.py): the last line of an answer says what the agent wants to do next. It is for the portal, not for the person.
+_NEXT_RE = re.compile(r"\s*<portal-next\b([^>]*)>(.*?)(?:</portal-next>|\Z)\s*", re.S)
+_NEXT_BEGUN_RE = re.compile(r"\s*<(?:p(?:o(?:r(?:t(?:a(?:l(?:-(?:n(?:e(?:x(?:t[^>]*)?)?)?)?)?)?)?)?)?)?)?\Z")
+_ROUND_RE = re.compile(r'\A\s*<portal-round n="(\d{1,5})" kind="([a-z]{1,12})" left="(\d{1,5})">')
+
+# The owner's answer to a request of this chat (approvals.py), sent by the portal.
+_ANSWER_RE = re.compile(r'\A\s*<portal-answer state="(allowed|declined|failed)" title="([^"]{0,900})">')
+
+
+def visible(text: str, live: bool = False) -> str:
+    """An answer without that line; while the answer is still being written, without its beginning too."""
+    if "<portal-next" in text:
+        text = _NEXT_RE.sub("\n\n", text).strip()
+    return _NEXT_BEGUN_RE.sub("", text) if live and "<" in text[-200:] else text
+
+
+def next_step(text: str) -> tuple[str | None, str, int | None]:
+    """What the agent chose: the state, its sentence, and the minutes of a rest."""
+    found = list(_NEXT_RE.finditer(text or ""))
+    if not found:
+        return None, "", None
+    state = re.search(r'state\s*=\s*"?([a-z]+)', found[-1][1])
+    minutes = re.search(r'minutes\s*=\s*"?(\d{1,4})', found[-1][1])
+    chosen = state[1] if state and state[1] in ("continue", "rest", "blocked", "done") else None
+    return chosen, " ".join(found[-1][2].split())[:240], int(minutes[1]) if minutes else None
+
+
+def round_of(text: str) -> dict:
+    """What a message of the portal itself is: a round of persistent work (number, kind, minutes left) or the owner's answer; {} for any other message."""
+    answer = _ANSWER_RE.match(text)
+    if answer:
+        return {"answer": answer[1], "about": html.unescape(answer[2])}
+    match = _ROUND_RE.match(text)
+    return {"round": int(match[1]), "step": match[2], "left": int(match[3])} if match else {}
 
 
 # The composer used to write an empty paragraph as a literal &nbsp; line; old messages still carry it.
@@ -92,7 +129,7 @@ def parse_head(path: Path) -> dict:
                 if not preview and d.get("type") == "user" and not d.get("isMeta") and not d.get("isSidechain") and not d.get("isCompactSummary"):
                     msg = d.get("message")
                     text = _text_of(msg.get("content")) if isinstance(msg, dict) else ""
-                    text = prompt(text)
+                    text = commands.subject(prompt(text))
                     if text:
                         preview = scrub(" ".join(text.split())[:2000])[:PREVIEW]
                 if cwd and preview and first_ts:

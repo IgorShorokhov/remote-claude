@@ -1,0 +1,1 @@
+.pace-box{display:block;position:relative}.pace-mark{top:-4px;bottom:-4px;left:clamp(1px,calc(var(--pace)*100%),calc(100% - 1px));background:var(--text);width:3px;box-shadow:0 0 0 1.5px var(--card);border-radius:2px;margin-left:-1.5px;position:absolute}

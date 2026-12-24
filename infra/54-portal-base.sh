@@ -258,8 +258,11 @@ put /etc/systemd/system/agent-portal.slice 644 root:root <<'EOT'
 Description=Портал (лимит памяти)
 
 [Slice]
-MemoryHigh=300M
-MemoryMax=384M
+MemoryHigh=1G
+MemoryMax=1.5G
+MemorySwapMax=256M
+CPUWeight=500
+IOWeight=500
 EOT
 
 put /usr/local/lib/agent-portal-sockperm 755 root:root <<'EOT'
@@ -295,10 +298,14 @@ RuntimeDirectoryMode=0750
 WorkingDirectory=/opt/agent-portal/app
 EnvironmentFile=/etc/agent-system/portal.env
 Environment=HOME=/home/claude
+Environment=MALLOC_ARENA_MAX=2
 ExecStart=/opt/agent-portal/venv/bin/uvicorn app.main:app --uds /run/agent-portal/portal.sock --no-server-header --no-access-log --ws-max-size 65536
 ExecStartPost=/usr/local/lib/agent-portal-sockperm
 Restart=always
-RestartSec=3
+RestartSec=1
+LimitNOFILE=65536
+NotifyAccess=main
+WatchdogSignal=SIGKILL
 $SANDBOX
 
 [Install]
@@ -502,7 +509,7 @@ if cut -c1 "$S/verbose.txt" | grep -qvE '^[-d]$'; then
 fi
 mkdir "$S/new"
 tar -xzf "$S/in.tgz" -C "$S/new" --no-same-owner --no-same-permissions
-for f in app/main.py app/security.py static/index.html requirements.txt; do
+for f in app/main.py app/security.py static/app/index.html requirements.txt; do
   [ -f "$S/new/$f" ] || { echo "в архиве нет $f, отказ" >&2; exit 1; }
 done
 chown -R root:root "$S/new"

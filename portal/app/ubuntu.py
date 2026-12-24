@@ -21,8 +21,6 @@ WHITELIST_UNITS = (
     "agent-host",
     "caddy",
     "kasmvnc",
-    "kasmvnc-chat",
-    "chat-desktop",
     "oauth2-proxy",
     "syncthing@claude",
 )

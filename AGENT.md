@@ -1,88 +1,88 @@
-# Инструкция для агента: установить Remote Claude на VPS
+# Instructions for an agent: install Remote Claude on a VPS
 
-Ты (агент) ставишь Remote Claude на сервер человека. Делай шаги строго по порядку. Команды копируй как есть.
+You (the agent) are installing Remote Claude on a person's server. Follow the steps in order. Copy the commands as they are.
 
-## Правила
+## Rules
 
-1. Не придумывай своих команд и не правь файлы в `infra/`, `kit/`, `portal/`. Меняешь только `kit.conf`.
-2. Если команда закончилась строкой `ШАГ НЕ ПРОШЁЛ` или `ОШИБКА`, остановись. Покажи человеку последние 30 строк вывода и спроси, что делать. Повторить ту же команду один раз можно: установщик безопасно повторяется.
-3. Секреты (Client secret Google, вход в Claude) вводит **только человек** в своём терминале. Никогда не проси прислать их тебе в чат.
-4. Всё, что начинается с `sudo`, запускай на сервере в папке репозитория.
-5. Установка идёт 10–25 минут. Не прерывай команду, пока она печатает.
+1. Do not invent your own commands and do not edit files in `infra/`, `kit/` or `portal/`. You only change `kit.conf`.
+2. If a command ends with the line `ШАГ НЕ ПРОШЁЛ` (step failed) or `ОШИБКА` (error), stop. Show the person the last 30 lines of output and ask what to do. You may repeat the same command once: the installer is safe to re-run.
+3. Secrets (the Google Client secret, the Claude sign-in) are entered **only by the person** in their own terminal. Never ask them to send these to you in chat.
+4. Run everything that starts with `sudo` on the server, in the repository folder.
+5. Installation takes 10–25 minutes. Do not interrupt a command while it is printing.
 
-## Шаг 0. Что нужно до начала (проверь с человеком)
+## Step 0. What is needed first (check with the person)
 
-- VPS: Ubuntu 24.04, процессор x86_64, от 2 ГБ памяти (лучше 4 ГБ), от 15 ГБ диска. Ты подключён к нему по SSH пользователем с `sudo`.
-- Подписка Claude Pro или Max у человека.
-- Аккаунт Google: им человек будет входить на сайт.
-- Одно из двух:
-  - **свой домен** (например `claude.example.com`), у которого A-запись указывает на IP сервера, и открытые у хостинга порты 80 и 443;
-  - или **аккаунт Tailscale** (бесплатный), если домена нет.
+- A VPS: Ubuntu 24.04, x86_64, at least 2 GB of memory (4 GB is better), at least 15 GB of disk. You are connected over SSH as a user with `sudo`.
+- The person has a Claude Pro or Max subscription.
+- A Google account they will use to sign in to the site.
+- One of two:
+  - **their own domain** (for example `claude.example.com`) with an A record pointing to the server's IP, and ports 80 and 443 open at the hosting provider;
+  - or a **Tailscale account** (free) if there is no domain.
 
-## Шаг 1. Скачать репозиторий на сервер
+## Step 1. Clone the repository on the server
 
 ```
 sudo apt-get update && sudo apt-get install -y git
-git clone <адрес репозитория, который дал человек> remote-claude
+git clone <repository address the person gave> remote-claude
 cd remote-claude
 ```
 
-Если репозиторий закрытый, `git clone` попросит вход: попроси человека дать доступ (токен или ключ развёртывания) и не печатай токен в чат.
+If the repository is private, `git clone` asks for a sign-in: ask the person to give access (a token or a deploy key) and do not print the token in chat.
 
-## Шаг 2. Задать вопросы человеку
+## Step 2. Ask the questions
 
-Задай человеку эти вопросы, по одному, и запиши ответы:
+Ask one at a time and write down the answers:
 
-1. **Почта Google владельца** (только этот человек будет администратором).
-2. **Почты друзей**, которым тоже можно входить (можно «никого»; потом их добавляют на странице Access).
-3. **Свой домен или Tailscale?** Если домен: какое имя сайта (например `claude.example.com`)? Проверь вместе с ним, что A-запись домена уже указывает на IP сервера.
-4. **В какой стране сервер?** Если в России (или другой стране, где Claude недоступен), нужен прокси WARP.
-5. **Какие разделы нужны?** Предложи готовый набор:
-   - **обычный** (советуем): Code Web, Console, Prompts, Skills, System instructions, Memory, Access;
-   - **минимум**: Code Web, Prompts, Skills, System instructions;
-   - **всё**: обычный + Computers (подключить свой компьютер и Chrome), API Agent (агент на других моделях за деньги по API), голосовой ввод (нужно 4 ГБ памяти).
-6. **Ночные резервные копии** на этом же сервере: да или нет (советуем да).
+1. **The owner's Google email** (only this person will be the administrator).
+2. **Friends' emails** that may also sign in ("nobody" is fine; they can be added later on the Access page).
+3. **Own domain or Tailscale?** With a domain: what is the site name (for example `claude.example.com`)? Check together that its A record already points to the server.
+4. **Which country is the server in?** If Claude is not available there (Russia, for example), the WARP proxy is needed.
+5. **Which sections?** Offer a preset:
+   - **standard** (recommended): Code Web, Console, Skills, System instructions, Memory, Access;
+   - **minimal**: Code Web, Skills, System instructions;
+   - **all**: standard plus Computers (connect their computer and Chrome), API Agent (an agent on other models, paid per API use), voice input (needs 4 GB of memory).
+6. **Nightly backups** on the same server: yes or no (recommend yes).
 
-## Шаг 3. Записать kit.conf
+## Step 3. Write kit.conf
 
 ```
 cp kit.conf.example kit.conf
 nano kit.conf
 ```
 
-Заполни по ответам (значения в двойных кавычках):
+Fill it in from the answers (values in double quotes):
 
-| Ответ | Что написать |
+| Answer | What to write |
 |---|---|
-| почта владельца | `OWNER_EMAIL="name@gmail.com"` |
-| почты друзей | `MEMBERS="a@gmail.com b@gmail.com"` или `MEMBERS=""` |
-| свой домен | `SITE_MODE="domain"` и `DOMAIN="claude.example.com"` |
-| Tailscale | `SITE_MODE="tailscale"` и `DOMAIN=""` |
-| сервер в России | `PROXY="warp"`, иначе `PROXY="none"` |
-| набор разделов | в строках `FEATURE_…` поставь `"yes"` или `"no"` по таблице в комментарии файла |
-| резервные копии | `BACKUPS="yes"` или `BACKUPS="no"` |
+| owner's email | `OWNER_EMAIL="name@gmail.com"` |
+| friends' emails | `MEMBERS="a@gmail.com b@gmail.com"` or `MEMBERS=""` |
+| own domain | `SITE_MODE="domain"` and `DOMAIN="claude.example.com"` |
+| Tailscale | `SITE_MODE="tailscale"` and `DOMAIN=""` |
+| Claude unavailable in the server's country | `PROXY="warp"`, otherwise `PROXY="none"` |
+| sections | set each `FEATURE_…` line to `"yes"` or `"no"` |
+| backups | `BACKUPS="yes"` or `BACKUPS="no"` |
 
-Проверь:
+Check:
 
 ```
 ./install.sh check-config
 ```
 
-Должен напечататься список «Владелец…, Адрес…, Разделы…». Покажи его человеку и спроси «всё верно?». Если есть строка `ОШИБКА в настройках`, исправь то, что в ней названо.
+It should print a list with the owner («Владелец»), the address («Адрес») and the sections («Разделы»). Show it to the person and ask whether it is right. If there is a line `ОШИБКА в настройках` (settings error), fix what it names.
 
-## Шаг 4. Установка
+## Step 4. Install
 
 ```
 sudo ./install.sh
 ```
 
-Что будет происходить (8 шагов, у каждого заголовок `== Шаг N/8`):
+There are 8 steps, each with a heading `== Шаг N/8`:
 
-- **Шаг 3 (сеть), только Tailscale:** напечатается ссылка `https://login.tailscale.com/...`. Передай её человеку: он открывает и входит в Tailscale. Команда сама продолжит.
-- **Шаг 7, только Tailscale:** может появиться ссылка на включение Funnel. Передай человеку: он открывает её и нажимает Enable.
-- **Шаг 7, свой домен:** получение сертификата занимает до 3 минут.
+- **Step 3 (network), Tailscale only:** a link `https://login.tailscale.com/...` is printed. Give it to the person: they open it and sign in to Tailscale. The command continues by itself.
+- **Step 7, Tailscale only:** a link to enable Funnel may appear. The person opens it and presses Enable.
+- **Step 7, own domain:** getting the certificate takes up to 3 minutes.
 
-В конце выполнится проверка. Нормальный итог первой установки:
+A check runs at the end. A normal result of the first installation:
 
 ```
 Итог: сервер готов, осталось сделать человеку:
@@ -90,40 +90,40 @@ sudo ./install.sh
   - Claude: ...
 ```
 
-Если вместо этого `Итог: есть ОШИБКИ`, выполни правило 2.
+This means the server is ready and the person still has to do the two sign-ins. If you see `Итог: есть ОШИБКИ` (there are errors), follow rule 2.
 
-## Шаг 5. Вход через Google (делает человек, ты только объясняешь)
+## Step 5. Google sign-in (the person does it, you only explain)
 
-Передай человеку эту инструкцию, подставив адрес сайта из вывода установки:
+Give the person these instructions with their site address filled in:
 
-1. Откройте https://console.cloud.google.com, создайте проект (любое имя).
-2. Меню **Google Auth Platform** (раньше называлось APIs & Services → OAuth consent screen): **Get started**, имя приложения любое, почта поддержки — ваша, аудитория **External**. Затем **Audience → Test users**: добавьте свою почту и почты друзей.
-3. **Clients → Create client** (или APIs & Services → Credentials → Create credentials → OAuth client ID): тип **Web application**. В **Authorized redirect URIs** добавьте ровно: `https://АДРЕС-САЙТА/oauth2/callback`. Нажмите Create.
-4. Скопируйте Client ID и Client secret.
-5. В своём терминале SSH, в папке `remote-claude`, выполните `sudo ./install.sh google` и вставьте их (secret на экране не виден).
+1. Open https://console.cloud.google.com and create a project (any name).
+2. Menu **Google Auth Platform** (formerly APIs & Services → OAuth consent screen): **Get started**, any app name, your support email, audience **External**. Then **Audience → Test users**: add your email and your friends' emails.
+3. **Clients → Create client**: type **Web application**. In **Authorized redirect URIs** add exactly `https://SITE-ADDRESS/oauth2/callback`. Press Create.
+4. Copy the Client ID and the Client secret.
+5. In your own SSH terminal, in the `remote-claude` folder, run `sudo ./install.sh google` and paste them (the secret is not shown on screen).
 
-Пока приложение в режиме Testing, войти могут только почты из списка Test users. Новых друзей добавляйте и туда, и на страницу Access портала.
+While the app is in Testing mode only the Test users can sign in. Add new friends both there and on the portal's Access page.
 
-## Шаг 6. Вход в Claude (делает человек)
+## Step 6. Sign in to Claude (the person does it)
 
-Попроси человека в своём SSH, в папке `remote-claude`, выполнить:
+Ask the person to run this in their own SSH terminal, in the `remote-claude` folder:
 
 ```
 sudo ./install.sh claude-login
 ```
 
-Он выбирает тему, вход подпиской Claude, открывает ссылку, входит, вставляет код. Когда появится строка ввода Claude, пишет `/exit`.
+They pick a theme, choose the Claude subscription sign-in, open the link, sign in and paste the code. When the Claude prompt appears they type `/exit`.
 
-## Шаг 7. Финальная проверка
+## Step 7. Final check
 
 ```
 sudo ./install.sh doctor
 ```
 
-Нужен итог `Итог: всё готово. Откройте https://… и войдите почтой …`. Сообщи человеку адрес сайта. Готово.
+The expected result is `Итог: всё готово. Откройте https://… и войдите почтой …` (all done, open the address and sign in). Tell the person the address. Done.
 
-## Потом
+## Later
 
-- **Обновить** до новой версии: `cd remote-claude && git pull && sudo ./install.sh`.
-- **Поменять разделы** или добавить почты: правка `kit.conf`, затем `sudo ./install.sh`. Почты удобнее менять на странице Access в самом портале.
-- **Что-то не работает:** `sudo ./install.sh doctor` и показать вывод человеку. Журнал установки: `/var/log/remote-claude-install.log`.
+- **Update:** `cd remote-claude && git pull && sudo ./install.sh`.
+- **Change sections or add emails:** edit `kit.conf`, then `sudo ./install.sh`. Emails are easier to change on the Access page.
+- **Something does not work:** `sudo ./install.sh doctor` and show the output to the person. Log: `/var/log/remote-claude-install.log`.

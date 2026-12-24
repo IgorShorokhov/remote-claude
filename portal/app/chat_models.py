@@ -53,7 +53,17 @@ def read_tail(uid, path, modified, size):
 _UNSET = object()
 
 
-def snapshot(sid, records, path=_UNSET):
+def snapshot(sid, records, path=_UNSET, live=False):
+    """The saved model of a chat. A chat that is not running names the current model of a retired one, which it will start on."""
+    result = _snapshot(sid, records, path)
+    if not live:
+        for key in ('model', 'effort_model'):
+            if models.retired(result.get(key)):
+                result[key] = models.current(result[key])
+    return result
+
+
+def _snapshot(sid, records, path):
     saved = records.get(sid, {})
     saved = {key: saved[key] for key in ('model', 'effort', 'model_source', 'model_saved_at', 'effort_model', 'effort_source', 'effort_saved_at', 'auto') if key in saved}
     if path is _UNSET:

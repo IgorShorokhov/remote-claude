@@ -64,19 +64,9 @@ def catalog() -> list[dict]:
     return items
 
 
-def catalog_note() -> str:
-    items = catalog()
-    if not items:
-        return ""
-    lines = "\n".join(f"- {item['name']}: {item['description']}" for item in items)
-    return ("\n\nSkills: ready instructions for kinds of tasks, in ~/.claude/skills/<name>/SKILL.md. Before a task that fits one, read its "
-            "SKILL.md with `cat` and follow it; a skill marked for every reply always applies.\n" + lines)
-
-
 # ---------------------------------------------------------------- the Skills section of the portal (decision 228)
 # One set of skills for every account: everyone can read them, only an admin can change them, since a change alters Claude for all.
 # A deleted skill or replaced file goes to a trash folder, never straight to nothing.
-
 
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 TEXT_MAX = 1024 * 1024

@@ -1,1 +1,0 @@
-import{Ct as e,Ot as t}from"./index-6CKiMoUA.js";var n=t();function r(){let[t,r]=(0,n.useState)(null);return(0,n.useEffect)(()=>{let t=!0;return e(`/api/me`,{quiet:!0}).then(e=>{t&&r(e)},()=>{}),()=>{t=!1}},[]),t}export{r as t};

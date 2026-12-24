@@ -1,6 +1,21 @@
 import AppKit
 import ApplicationServices
 
+// The app and the agent ask here because macOS keeps its first answer for the life of a process.
+if CommandLine.arguments.contains("--access") {
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    var folders = false
+    if CommandLine.arguments.contains("--folders") {
+        let read = ["Desktop", "Documents", "Downloads"].map { (try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent($0).path)) != nil }
+        folders = !read.contains(false)
+    }
+    let guarded = open(home.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db").path, O_RDONLY)
+    if guarded >= 0 { close(guarded) }
+    let access: [String: Any] = ["control": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess(), "folders": folders, "disk": guarded >= 0]
+    FileHandle.standardOutput.write(try! JSONSerialization.data(withJSONObject: access))
+    exit(0)
+}
+
 guard AXIsProcessTrusted() else {
     FileHandle.standardError.write(Data("Accessibility is not allowed".utf8))
     exit(2)

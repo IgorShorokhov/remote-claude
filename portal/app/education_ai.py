@@ -16,7 +16,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import agentctl, config, models, personal, usage, usage_stats
+from . import agentctl, config, models, personal, providers, usage, usage_stats
 from .tasks import keep
 
 log = logging.getLogger(__name__)
@@ -429,13 +429,15 @@ def build_router() -> APIRouter:
     async def health():
         try:
             await agentctl.hub.ensure()
-            host_ok = agentctl.hub.connected
+            host_ok = agentctl.hub.connected and providers.enabled("claude")
         except Exception:
             host_ok = False
         return {"ok": host_ok, "model": TARGET_MODEL, "effort": TARGET_EFFORT}
 
     @router.post("/ask")
     async def ask(body: AskIn):
+        if not providers.enabled("claude"):
+            raise HTTPException(503, providers.reason("claude"))
         created = False
         if body.session_id:
             async with _lock:

@@ -13,7 +13,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard
-from . import agentctl, chat_lifecycle, focus_chat, identity, chat_models, chat_runtime, cli_controls, config, decision, fsroots, limits, models, outbox, ownership, pcguard, prefs, temporary, tmuxctl, transcript, uploads, users
+from . import agentctl, chat_lifecycle, chat_queue, helpers, identity, chat_models, chat_runtime, cli_controls, config, decision, folders, fsroots, limits, marks, models, outbox, ownership, pcguard, persistent, plan, policy, prefs, providers, temporary, tmuxctl, transcript, uploads, users
 from .history import UUID_RE, HistoryIndex, scrub
 
 TITLE_LEN = 60
@@ -43,6 +43,11 @@ class ChatModelIn(BaseModel):
     effort: str | None = None
 
 
+class HelpersIn(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    mode: str
+
+
 class TitleIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     title: str
@@ -61,6 +66,12 @@ class CopyRecentIn(BaseModel):
     name: str = Field(..., max_length=255)
 
 
+def listed(items: list[dict], groups: list[dict]) -> list[dict]:
+    """The newest chats, and every chat the person put into a folder whatever its age."""
+    kept = {sid for group in groups for sid in group["chats"]}
+    return items[:MAX_LIST] + [it for it in items[MAX_LIST:] if it["id"] in kept]
+
+
 def chat_root() -> Path:
     return users.chat_root()
 
@@ -76,6 +87,17 @@ def build_command(sid: str, model: str | None, effort: str | None, resume_path: 
     if effort in chat_models.EFFORTS:
         command += ["--effort", effort]
     return command
+
+
+def written_by(sid: str, path: Path | None, target: str | None) -> str | None:
+    """The model that must compact a sleeping chat before `target` reads it, or None when the chat can start on `target` at once."""
+    if path is None or config.CHAT_MODE != 'agent' or not target or target == models.OPUSPLAN or models.engine_of(target) != 'claude':
+        return None
+    info = path.stat()
+    last = models.current(chat_models.read_tail(users.uid(), str(path), info.st_mtime_ns, info.st_size).get('model'))
+    if not last or last == target or not models.FULL_RE.fullmatch(last) or not models.allowed_for_user(last):
+        return None
+    return last if agentctl.compact_before(sid, last, target) else None
 
 
 def _temp_expired(sid: str) -> bool:
@@ -144,7 +166,7 @@ async def live_sessions() -> tuple[dict[str, dict], list[dict]]:
     if items is None:
         return {}, []
     _, names = await tmuxctl.claude_count()
-    occupied = await tmuxctl.occupied_names(await tmuxctl.list_sessions(all_users=True) or [])
+    occupied = await tmuxctl.occupied_names(await tmuxctl.list_sessions(all_users=True) or [], names)
     chats: dict[str, dict] = {}
     consoles = []
     for i in items:
@@ -212,7 +234,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
             "model": temp_record.get("model"),
         }]
         seen = {temp_id}
-        for it in [i for i in await asyncio.to_thread(history.items) if not focus_chat.is_focus(i["id"])][:MAX_LIST]:
+        groups = await asyncio.to_thread(folders.load)
+        for it in listed(await asyncio.to_thread(history.items), groups):
             s = live.get(it["id"])
             seen.add(it["id"])
             out.append({
@@ -234,7 +257,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
             seen.add(sid)
             out.append({"id": sid, "title": title, "cwd": s["path"], "modified": s["created"], "active": True, "awake": chat_lifecycle.awake(sid, True, records), "name": s["name"], "claude": s["claude"], "starting": s["starting"], "empty": True})
         for sid, record in records.items():
-            if sid not in seen and not focus_chat.is_focus(sid) and "/education-ai" not in (record.get("cwd") or ""):
+            if sid not in seen and "/education-ai" not in (record.get("cwd") or ""):
                 out.append({"id": sid, "title": titles.get(sid) or "New chat", "cwd": record["cwd"], "modified": record["modified"], "active": False, "awake": False, "name": None, "claude": False, "empty": True})
         had_live = False
         for item in out:
@@ -246,14 +269,17 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 current_records = chat_lifecycle.load()
             known_paths = history.paths()
             for item in out:
-                remembered = chat_models.snapshot(item['id'], current_records, path=known_paths.get(item['id']))
+                remembered = chat_models.snapshot(item['id'], current_records, path=known_paths.get(item['id']), live=bool(item.get('name')))
                 item.update(remembered)
                 if remembered.get('model') and remembered != {key: current_records.get(item['id'], {}).get(key) for key in remembered}:
                     chat_lifecycle.save(item['id'], item['awake'], item['cwd'], item['modified'], **remembered)
+                mode = helpers.mode_of(current_records.get(item['id']))
+                item['helpers'] = mode if policy.helper_mode_allowed(mode) else helpers.DEFAULT
         await asyncio.to_thread(apply_models, records)
         out.sort(key=lambda c: (0 if c.get("temporary") else 1, -c["modified"]))
         return {
             "chats": out,
+            "folders": groups,
             "consoles": [{"name": c["name"], "title": c["title"], "path": c["path"], "claude": c["claude"]} for c in consoles],
         }
 
@@ -263,8 +289,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
 
         def search():
             titles = load_titles()
-            items = [i for i in history.items() if not focus_chat.is_focus(i["id"])][:MAX_LIST]
-            seen = {it["id"] for it in items} | {focus_chat.sid()}
+            items = listed(history.items(), folders.load())
+            seen = {it["id"] for it in items}
             for sid, record in chat_lifecycle.load().items():
                 if sid not in seen and not temporary.is_temporary(sid):
                     items.append({"id": sid, "cwd": record["cwd"], "preview": "", "modified": record["modified"]})
@@ -429,12 +455,12 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 await asyncio.to_thread(outbox.ensure, folder)
                 sid = str(uuid.uuid4())
                 name = session_name(sid)
-                auto = bool(body.draft and decision.available())
+                auto = bool(body.draft and decision.available() and models.allowed_for_user(decision.AUTO))
                 if auto:
                     model, effort = decision.AUTO, None
                 else:
-                    model = await asyncio.to_thread(models.validate, models.DEFAULT)
-                    effort = models.fit_effort(model, models.DEFAULT_EFFORT)
+                    model = await asyncio.to_thread(models.validate, models.clamp_model_for_user(models.DEFAULT))
+                    effort = models.fit_effort_for_user(model, models.DEFAULT_EFFORT) or None
                 if body.draft:
                     await asyncio.to_thread(ownership.claim, sid)
                 else:
@@ -465,10 +491,12 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 if body.model == decision.AUTO:
                     if not decision.available():
                         raise HTTPException(400, 'Auto is not available: no decision key is set')
+                    if not models.allowed_for_user(decision.AUTO):
+                        raise HTTPException(403, 'Auto mode is not available for your account')
                     model = decision.AUTO
                 else:
                     if not models.allowed_for_user(body.model):
-                        raise HTTPException(403, 'Fable models are only available to the portal owner')
+                        raise HTTPException(403, models.refusal(body.model))
                     model = await asyncio.to_thread(models.validate, body.model)
                 if has_history and model != decision.AUTO:
                     existing_engine = (records.get(sid) or {}).get('engine') or models.engine_of(previous.get('model'))
@@ -480,8 +508,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 else:
                     if body.effort is not None and body.effort not in chat_models.EFFORTS:
                         raise HTTPException(400, 'bad effort')
-                    if models.is_guest() and body.effort is not None and body.effort not in models.GUEST_EFFORTS:
-                        raise HTTPException(403, 'Effort levels above high are only available to the portal owner')
+                    if models.is_guest() and body.effort is not None and body.effort not in policy.allowed_efforts():
+                        raise HTTPException(403, 'Effort level not allowed for your account')
                     allowed_efforts = models.efforts_for_user(model)
                     if not allowed_efforts:
                         effort = None
@@ -496,10 +524,64 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     extra['engine'] = models.engine_of(model) if model != decision.AUTO else None
                 await asyncio.to_thread(chat_lifecycle.save, sid, False, item['cwd'], item['modified'],
                                         model=model, model_source='selected', model_saved_at=time.time(),
-                                        effort=effort, effort_model=model, effort_source='selected', **extra)
+                                        effort=effort, effort_model=model, effort_source='selected',
+                                        auto_pinned=True if model == decision.AUTO else None, **extra)
             except tmuxctl.TmuxError as e:
                 raise _tm(e)
         return {'id': sid, 'model': model, 'effort': effort}
+
+    @r.get('/api/chats/{sid}/helpers')
+    async def chat_helpers(sid: str):
+        if not UUID_RE.fullmatch(sid):
+            raise HTTPException(400, 'bad id')
+        records = await asyncio.to_thread(chat_lifecycle.load)
+        mode = helpers.mode_of(records.get(sid))
+        if not policy.helper_mode_allowed(mode):
+            mode = helpers.DEFAULT
+        return {'mode': mode, 'modes': list(policy.allowed_helper_modes())}
+
+    @r.patch('/api/chats/{sid}/helpers')
+    async def set_chat_helpers(sid: str, body: HelpersIn):
+        if not UUID_RE.fullmatch(sid):
+            raise HTTPException(400, 'bad id')
+        if not helpers.valid(body.mode):
+            raise HTTPException(400, 'bad mode')
+        if not policy.helper_mode_allowed(body.mode):
+            raise HTTPException(403, 'Helper mode not allowed for your account')
+        async with lock:
+            records = await asyncio.to_thread(chat_lifecycle.load)
+            hist = await asyncio.to_thread(history.find, sid)
+            try:
+                live, _ = await live_sessions()
+            except tmuxctl.TmuxError as e:
+                raise _tm(e)
+            record = records.get(sid)
+            sess = live.get(sid)
+            if record is None and hist is None and sess is None:
+                raise HTTPException(404, 'no such chat')
+            cwd = (record or {}).get('cwd') or (sess or {}).get('path') or (hist or {}).get('cwd')
+            if not isinstance(cwd, str) or not cwd:
+                raise HTTPException(409, 'chat folder unknown')
+            awake = bool(record['awake']) if record and 'awake' in record else (sess is not None)
+            modified = (record or hist or {}).get('modified') or (sess or {}).get('created') or time.time()
+            await asyncio.to_thread(helpers.set_mode, sid, {'awake': awake, 'cwd': cwd, 'modified': modified}, body.mode)
+            applies = 'now'
+            try:
+                await agentctl.refresh()
+                chat = next((c for c in agentctl.hub.visible() if c.session_id == sid or c.meta.get('sid') == sid), None)
+                if chat is None and agentctl.has(session_name(sid)):
+                    chat = agentctl.chat_for(session_name(sid))
+                if chat is not None:
+                    if getattr(chat, 'engine', 'claude') == 'agy':
+                        chat.meta['helpers'] = body.mode
+                        await agentctl.hub.call({'op': 'meta', 'name': chat.name, 'meta': {'helpers': body.mode}})
+                    else:
+                        started = chat.meta.get('helpers') or helpers.DEFAULT
+                        if helpers.flags(started) != helpers.flags(body.mode) or helpers.env(started) != helpers.env(body.mode):
+                            applies = 'after_restart'
+            except tmuxctl.TmuxError as e:
+                raise _tm(e)
+        return {'id': sid, 'mode': body.mode, 'applies': applies}
 
     @r.post("/api/consoles", status_code=201)
     async def console_new():
@@ -525,7 +607,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
 
     @r.get("/api/chats/{sid}/transcript")
     async def chat_transcript(sid: str, after: int | None = Query(None, ge=0), tail: bool = False,
-                              before: int | None = Query(None, ge=0)):
+                              before: int | None = Query(None, ge=0), check: str | None = Query(None, max_length=800),
+                              stop: int = Query(0, ge=0), seen: str | None = Query(None, max_length=40)):
         if not UUID_RE.fullmatch(sid):
             raise HTTPException(400, "bad id")
         try:
@@ -537,13 +620,13 @@ def build_router(history: HistoryIndex) -> APIRouter:
             raise HTTPException(404, "no such chat")
         path = await asyncio.to_thread(transcript.locate, config.HISTORY_DIR, sid)
         if path is None:
-            return {"id": sid, "file": False, "items": [], "next": 0, "start": 0}
-        if before is not None:
-            res = await asyncio.to_thread(transcript.read_back, path, before)
-        elif tail and after is None:
-            res = await asyncio.to_thread(transcript.read_back, path)
-        else:
-            res = await asyncio.to_thread(transcript.read, path, after)
+            return {"id": sid, "file": False, "items": [], "next": 0, "start": 0, "persistent": persistent.view(sid)}
+        res = await asyncio.to_thread(transcript.page, path, after, tail, before, stop, seen)
+        if check:
+            res["delivered"] = await asyncio.to_thread(transcript.delivered, path, check.split(",")[:20])
+        if before is None:
+            res["plan"] = await asyncio.to_thread(plan.view, path)
+            res["persistent"] = persistent.view(sid)
         return {"id": sid, "file": True, **res}
 
     async def chat_outbox_folder(sid: str):
@@ -670,9 +753,11 @@ def build_router(history: HistoryIndex) -> APIRouter:
         is_temp = temporary.is_temporary(sid)
         if is_temp:
             await asyncio.to_thread(ensure_temporary)
+        if (body.text or "").strip():
+            await asyncio.to_thread(limits.check)
         # The question to Google takes a second or more and must not hold the lock: every client's chat list waits on it.
         early = None
-        if decision.available() and body.model in (None, 'default', decision.AUTO):
+        if decision.available() and models.allowed_for_user(decision.AUTO) and body.model in (None, 'default', decision.AUTO):
             known = await asyncio.to_thread(chat_lifecycle.load)
             kept = await asyncio.to_thread(chat_models.snapshot, sid, known)
             if (body.model if body.model not in (None, 'default') else kept.get('model')) == decision.AUTO:
@@ -702,16 +787,24 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 if own is not None:
                     await asyncio.to_thread(outbox.ensure, own)
                 remembered = await asyncio.to_thread(chat_models.snapshot, sid, records)
-                choice = body.model if body.model not in (None, 'default') else remembered.get('model') or models.DEFAULT
+                choice = body.model if body.model not in (None, 'default') else remembered.get('model') or models.clamp_model_for_user(models.DEFAULT)
+                if choice == decision.AUTO and not models.allowed_for_user(decision.AUTO):
+                    if body.model == decision.AUTO:
+                        raise HTTPException(403, 'Auto mode is not available for your account')
+                    choice = models.clamp_model_for_user(None)
+                # A chat with a history can only go on with the vendor that wrote it: another one would start it from nothing.
+                engine = (records.get(sid) or {}).get('engine') or models.engine_of(remembered.get('model'))
+                if not (body.fresh or temp_expired) and not providers.enabled(engine) and await asyncio.to_thread(agentctl.chat_has_history, sid):
+                    raise HTTPException(503, providers.reason(engine))
                 picked = None
                 if choice == decision.AUTO:
                     # Decided once, from the first message; the answer is saved in the chat and the chat keeps it.
                     picked = early or await asyncio.to_thread(decision.pick, body.text or '', decision.available())
                     model = picked['model']
                 else:
-                    if models.is_guest() and not models.allowed_for_user(choice):
+                    if not models.allowed_for_user(choice):
                         if body.model not in (None, 'default'):
-                            raise HTTPException(403, 'Fable models are only available to the portal owner')
+                            raise HTTPException(403, models.refusal(choice))
                         choice = models.clamp_model_for_user(choice)
                     model = await asyncio.to_thread(models.validate, choice)
                 if sid in live:
@@ -728,11 +821,20 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 effort = (models.fit_effort_for_user(model, picked['effort'] if picked else remembered.get('effort') or models.DEFAULT_EFFORT)
                           or None)
                 strategy = picked.get('strategy') if picked else remembered.get('strategy')
-                command = build_command(sid, model, effort, path)
-                await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort,
+                if strategy in ('subagents', 'workflow') and not policy.helper_mode_allowed(strategy):
+                    strategy = None
+                # The saved model was changed while the chat slept. A big history is first compacted by the model that wrote it, so the
+                # chat starts on that one and moves to the chosen model by itself; the message waits for the change on the server.
+                earlier = await asyncio.to_thread(written_by, sid, path, model)
+                begin = earlier or model
+                begin_effort = (models.fit_effort_for_user(begin, effort) or None) if earlier else effort
+                command = build_command(sid, begin, begin_effort, path)
+                await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=begin, effort=begin_effort,
                                      **({'task_scale': strategy} if strategy in identity.VALID_SCALES else {}))
+                if earlier and agentctl.has(name):
+                    await agentctl.chat_for(name).plan_switch(model, effort)
                 await asyncio.to_thread(chat_lifecycle.save, sid, True, str(cwd), item.get("modified", time.time()),
-                                        model=model, model_source='auto' if picked else 'launch_requested', model_saved_at=time.time(),
+                                        model=model, model_source='auto' if picked else ('default' if body.model in (None, 'default') and (records.get(sid) or {}).get('model_source') == 'default' and remembered.get('model') == model else 'launch_requested'), model_saved_at=time.time(),
                                         effort=effort, effort_model=model, engine=models.engine_of(model),
                                         **({"temporary": True} if is_temp else {}),
                                         **({'auto': picked['source']} if picked else {}),
@@ -742,6 +844,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
             except tmuxctl.TmuxError as e:
                 raise _tm(e)
         return {"id": sid, "name": name, "started": True, "model": model, "effort": effort, **({'auto': picked['source']} if picked else {})}
+
+    persistent.opener = lambda sid: chat_open(sid, OpenIn())
 
     @r.post("/api/chats/{sid}/sleep")
     async def chat_sleep(sid: str, body: NewIn):
@@ -764,6 +868,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 modified = source.get("modified", source.get("created", time.time()))
                 if session:
                     await chat_models.remember_session(session['name'])
+                    persistent.put_down(sid)
                     await tmuxctl.kill(session["name"])
                 if temporary.is_temporary(sid):
                     await asyncio.to_thread(temporary.purge_safely, config.HISTORY_DIR, sid)
@@ -777,7 +882,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         try:
             if agentctl.has(name):
                 chat = agentctl.chat_for(name)
-                return {"ready": chat.alive and chat.ready and not chat.working, "reason": None}
+                return {"ready": chat.alive and chat.ready and (not chat.working or chat.switching), "reason": None}
             await tmuxctl.require_session(name)
             screen = await cli_controls.capture(name)
         except tmuxctl.TmuxError as e:
@@ -807,7 +912,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     await asyncio.to_thread(outbox.ensure, own)
                 remembered = await asyncio.to_thread(chat_models.snapshot, sid, records)
                 choice = remembered.get("model")
-                reset_to_auto = decision.available() and (choice in (None, "default", decision.AUTO) or bool(remembered.get("auto")))
+                reset_to_auto = temporary.keeps_auto(records.get(sid))
                 if sid in live:
                     await chat_models.remember_session(live[sid]["name"])
                     await tmuxctl.kill(live[sid]["name"])
@@ -823,12 +928,14 @@ def build_router(history: HistoryIndex) -> APIRouter:
                         effort=None, auto=None, acp=None, engine=None,
                     )
                     return {"id": sid, "cleared": True, "name": None, "started": False, "model": decision.AUTO, "effort": None}
-                if choice in (None, "default", decision.AUTO):
-                    model = await asyncio.to_thread(models.validate, models.LATEST["sonnet"])
+                if choice in (None, "default", decision.AUTO) or (records.get(sid) or {}).get("model_source") in ("auto", "default") or models.retired((records.get(sid) or {}).get("model")):
+                    model = await asyncio.to_thread(models.validate, models.clamp_model_for_user(models.DEFAULT))
+                    saved_effort, launch_source = models.TEMPORARY_EFFORT, "default"
                 else:
-                    safe_choice = models.clamp_model_for_user(choice) if models.is_guest() else choice
+                    launch_source = "launch_requested"
+                    safe_choice = models.clamp_model_for_user(choice)
                     model = await asyncio.to_thread(models.validate, safe_choice)
-                saved_effort = remembered.get("effort") if remembered.get("model") == model and remembered.get("effort") in chat_models.EFFORTS else None
+                    saved_effort = remembered.get("effort") if remembered.get("model") == model and remembered.get("effort") in chat_models.EFFORTS else None
                 effort = (models.fit_effort_for_user(model, saved_effort) or None) if saved_effort else None
                 if not models.efforts_for_user(model):
                     effort = None
@@ -839,8 +946,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
                 await tmuxctl.create(name, str(cwd), True, command, tag=sid, model=model, effort=effort)
                 await asyncio.to_thread(
                     chat_lifecycle.save, sid, True, str(cwd), time.time(),
-                    temporary=True, model=model, model_source="launch_requested", model_saved_at=time.time(),
-                    effort=effort, effort_model=model, engine=models.engine_of(model),
+                    temporary=True, model=model, model_source=launch_source, model_saved_at=time.time(),
+                    effort=effort, effort_model=model, engine=models.engine_of(model), auto=None,
                 )
             except pcguard.PcError as e:
                 raise HTTPException(e.status, e.detail)
@@ -905,6 +1012,10 @@ def build_router(history: HistoryIndex) -> APIRouter:
             except OSError:
                 pass
             await asyncio.to_thread(chat_lifecycle.remove, sid)
+            chat_queue.forget(sid)
+            persistent.forget(sid)
+            await asyncio.to_thread(folders.forget, sid)
+            await asyncio.to_thread(marks.looked, users.uid(), sid)
             await asyncio.to_thread(remove_empty, folder)
         return {"ok": True}
 

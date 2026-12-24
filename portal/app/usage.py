@@ -16,17 +16,16 @@ SESSION = 'portal@usage'
 TTL = 60.0
 KEEP_DELAY = 5.0
 KEEP_EVERY = 60.0
-KEEP_RECYCLE = 6 * 3600.0
-_kept: dict = {'born': 0.0}
+KEEP_FRESH = 300.0    # running chats report the limits with their replies; a reading this young needs no question of its own
 
 log = logging.getLogger('portal.usage')
 _lock = asyncio.Lock()
 _state: dict = {'data': None, 'checked': None, 'ok_at': None, 'error': None}
 
 BLOCK = re.compile(
-    r'^[ \t]*(Current session|Current week \(all models\))[ \t]*\n'
-    r'[ \t\u2580-\u259f]*(\d{1,3})%[ \t]+used[ \t]*(?=\n|$)'
-    r'(?:\n[ \t]*Resets[ \t]+([^\n]+?)[ \t]*(?=\n|$))?', re.M)
+    r'^[ \t]*(Current session|Current week \(all models\))(?:[ \t]+·[^\n]*)?[ \t]*\n'
+    r'[ \t\u2500-\u259f]*(\d{1,3})%[ \t]+used[ \t]*(?=\n|$)'
+    r'(?:\n[ \t]*Resets[ \t]+([^\n]+?)(?:[ \t]+·[^\n]*)?[ \t]*(?=\n|$))?', re.M)
 
 
 def parse(screen):
@@ -120,24 +119,6 @@ async def read_cli():
         await _tmux('kill-session', '-t', f'={SESSION}')
 
 
-async def read_kept():
-    """Ask /usage in the one long-lived service session, starting it again when it is gone or too old."""
-    rc, _ = await _tmux('has-session', '-t', f'={SESSION}')
-    if rc or time.time() - _kept['born'] >= KEEP_RECYCLE:
-        await _start_session()
-        _kept['born'] = time.time()
-    rows = await _ask_usage()
-    await _tmux('send-keys', '-t', f'={SESSION}:', 'Escape')
-    for _ in range(10):
-        await asyncio.sleep(.5)
-        try:
-            parse(await _screen())
-        except ValueError:
-            return rows
-    _kept['born'] = 0.0
-    return rows
-
-
 def keeper_enabled():
     chosen = os.environ.get('PORTAL_USAGE_KEEPER')
     if chosen is not None:
@@ -152,12 +133,20 @@ def remember_kept(rows):
     remember(rows + older, 'claude_cli_usage')
 
 
+def _fresh():
+    best = freshest()
+    return best is not None and time.time() - best[1] < KEEP_FRESH
+
+
 async def _keep_once():
-    try:
-        remember_kept(await asyncio.wait_for(read_kept(), 70))
-    except (ValueError, asyncio.TimeoutError, OSError) as error:
-        log.warning('usage reading failed: %s', str(error) or 'timeout')
-        _kept['born'] = 0.0
+    """Ask a running chat first. A separate Claude process costs about 240 MB, so it starts only when no chat can answer, and ends at once."""
+    if _fresh():
+        return
+    await _refresh()
+    if _fresh() or time.time() - _flight['cli_at'] < CLI_EVERY:
+        return
+    _flight['cli_at'] = time.time()
+    await _read_cli_once()
 
 
 async def _keep_forever():
@@ -311,7 +300,7 @@ async def _refresh():
 
 async def _read_cli_once():
     try:
-        remember(await asyncio.wait_for(read_cli(), 50), 'claude_cli_usage')
+        remember_kept(await asyncio.wait_for(read_cli(), 50))
     except (ValueError, asyncio.TimeoutError, OSError) as error:
         log.warning('usage reading failed: %s', str(error) or 'timeout')
 

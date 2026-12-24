@@ -154,10 +154,13 @@ def ensure_home() -> Path:
     return path
 
 
+def primary_chats() -> Path:
+    return Path(os.environ.get("PORTAL_CHAT_ROOT") or config.PORTAL_ROOTS[0] / "chats")
+
+
 def chat_root() -> Path:
     if is_primary():
-        raw = os.environ.get("PORTAL_CHAT_ROOT")
-        return Path(raw) if raw else config.PORTAL_ROOTS[0] / "chats"
+        return primary_chats()
     return users_dir() / uid() / "chats"
 
 
@@ -186,7 +189,7 @@ def path_allowed(value) -> bool:
     base = users_dir()
     if _inside(real, base) and real != base:
         return real.relative_to(base).parts[0] == uid()
-    owner_chats = Path(os.path.realpath(os.environ.get("PORTAL_CHAT_ROOT", config.PORTAL_ROOTS[0] / "chats")))
+    owner_chats = Path(os.path.realpath(primary_chats()))
     if _inside(real, owner_chats):
         return is_primary()
     return True
