@@ -13,7 +13,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .access import console_guard
-from . import agentctl, chat_lifecycle, chat_queue, helpers, identity, chat_models, chat_runtime, cli_controls, config, decision, folders, fsroots, limits, marks, models, outbox, ownership, pcguard, persistent, plan, policy, prefs, providers, temporary, tmuxctl, transcript, uploads, users
+from . import agentctl, assistant, chat_lifecycle, chat_queue, helpers, identity, chat_models, chat_runtime, cli_controls, config, decision, folders, fsroots, limits, marks, models, outbox, ownership, pcguard, persistent, plan, policy, prefs, providers, temporary, tmuxctl, transcript, uploads, users
 from .history import UUID_RE, HistoryIndex, scrub
 
 TITLE_LEN = 60
@@ -846,6 +846,8 @@ def build_router(history: HistoryIndex) -> APIRouter:
         return {"id": sid, "name": name, "started": True, "model": model, "effort": effort, **({'auto': picked['source']} if picked else {})}
 
     persistent.opener = lambda sid: chat_open(sid, OpenIn())
+    assistant.opener = persistent.opener
+    assistant.creator = lambda: chat_new(NewIn(draft=True))
 
     @r.post("/api/chats/{sid}/sleep")
     async def chat_sleep(sid: str, body: NewIn):

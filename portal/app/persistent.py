@@ -35,7 +35,8 @@ GOAL_CHARS = 2000
 QUIET = 1.0  # a turn that Claude starts by itself right after another one begins within this time
 SETTLED = 3.0
 REST_USUAL, REST_MAX = 10, 120
-CHECKS, CHECKS_MOST, CHECK_EVERY = 3, 10, 30 * MINUTE  # the more time was given, the more checks in a row must find nothing before an early end
+CHECKS, CHECKS_MOST, CHECK_EVERY = 1, 2, 90 * MINUTE
+STAGNANT_MAX, NOTE_HISTORY, SIMILAR_JACCARD = 3, 8, 0.65
 RETRIES = (1, 2, 5, 10, 15)
 LIMIT_RETRY = 15 * MINUTE
 LIMIT_WAIT = 6 * 3600  # a limit that opens later than this (the weekly one) needs the person's word to go on
@@ -50,37 +51,33 @@ _revived: dict[str, tuple[float, int]] = {}
 _missing: dict[str, float] = {}
 opener = None  # chats.py puts its own "wake this chat" here
 
-RULES = """Persistent mode: the person gave you this task together with a time to spend on it, because they want a deeper and better checked result than one ordinary answer gives.
+RULES = """Persistent mode: the person gave you this task together with a time budget so you can deliver a thorough, well-verified result without constant prompting.
 
 How to work:
-- Begin with a plan the person can follow, with your tool for plans (TaskCreate and TaskUpdate, or update_steps): 3 to 9 steps, each named by its result. Mark a step when it starts and when it is done, and keep the plan true in every round: what you decide to improve or check becomes a new step. The person looks at the plan to see where the work stands.
-- Use the time to make the result better. The first good version is where the work begins: look for its weak places, test it on real evidence, question your own assumptions, compare with another approach, and change the approach when the present one stops giving.
-- Before you end a turn, ask yourself what you would do if the person just wrote "keep going". If that would really improve, finish or verify the result, do it now, in the same turn.
+- Begin with a plan the person can follow, with your tool for plans (TaskCreate and TaskUpdate, or update_steps): 3 to 9 steps, each named by its result. Keep the plan true in every round.
+- Maintain an explicit checklist (`done_when`) derived from the request: the concrete requirements, outputs, and checks that must pass before the task is truly complete.
+- Work deeply while real unmet requirements, real bugs, or unverified edge cases remain. Question weak assumptions and change approach when the current one stops working.
+- Before ending a turn, ask whether any real requirement, bug, or verification step remains. If so, do it now in the same turn.
+- Once every requirement is verified with fresh evidence and the weakest edge case is checked, end honestly with `state="done"`. Do NOT invent busywork, speculative refactors, or redo already verified parts just to fill time.
 - Difficulty, partial progress or a long wait are no reason to stop. A long operation you started is yours to the end: watch it, find out why it failed, fix it.
-- More time is not more rights. Stay inside the request, do not touch what was not asked for, do not make changes for the sake of being busy. What needs the person's approval still needs it.
+- More time is not more rights. Stay inside the request, do not touch what was not asked for. What needs the person's approval still needs it.
 - Settle small questions yourself with a sensible assumption and name it in the final answer. Do not open a question dialog or a form while there is useful work that does not depend on it.
 - The clock is the command `date -u`. Look at it after long steps and plan so that the result is whole and checked before the deadline.
-- For work longer than half an hour keep a short journal, persistent-notes.md in the chat folder: the goal, what is done, what was tried and failed, what was found, what is next. Read it when your memory of the work was compacted.
+- For work longer than half an hour keep a short journal, persistent-notes.md in the chat folder: the goal, `done_when` checklist, what is done, what was tried and failed, what was found, what is next. Read it when your memory of the work was compacted.
 - New messages of the person add to the work unless they change or cancel it. Answer them, then go on.
 - Between rounds write one or two sentences about what you found or finished, no reports. The full answer comes once, at the end.
 
 The portal keeps the clock and sends you the next round after each turn. So end the last message of every turn with one line, which the person does not see:
 <portal-next state="continue">the next step, one short sentence in the person's language</portal-next>
-The states: continue (there is useful work), rest (nothing useful to do until something outside happens; add minutes="10" and say what you wait for; resting costs nothing), blocked (going on needs a decision or an access only the person has: ask it in the message itself, the clock stops until the answer), done (you see nothing more within the request that would noticeably improve the result)."""
+The states: continue (there is real unmet work or a bug to fix), rest (nothing useful to do until something outside happens; add minutes="10" and say what you wait for; resting costs nothing), blocked (going on needs a decision or an access only the person has: ask it in the message itself, the clock stops until the answer), done (every requirement is verified with fresh evidence and no real gap remains)."""
 
 ANGLES = (
     "You said the work is done. Check it against the request, point by point: for every requirement get fresh evidence (run it, open it, count it, read the "
-    "source again) instead of relying on what you remember. Fix what is missing.",
-    "Now be the strictest expert in this field. Where is the result weakest: a wrong assumption, a case nobody tried, an unsupported claim, a much simpler or "
-    "better way? Take the most serious point, test it for real, and improve the result if the point holds.",
-    "Look at the result with the eyes of the person who will use it. Open it the way they will. Is it clear, whole, convenient? What would they ask or stumble "
-    "over first? Take care of that.",
-    "Solve the most important part once more from the beginning, in a different way and without looking at the first solution. Compare the two on real evidence. "
-    "Where they differ, find out which one is right, and keep the better one.",
-    "Imagine the version of this result that would clearly impress the person, within the same request. What does it have that this one lacks: depth, precision, "
-    "a harder case, a cleaner form? Make the difference that matters most.",
+    "source again) instead of relying on what you remember. Fix any real gap or defect you find.",
+    "Run the strictest edge-case and real-user walkthrough: open the result the way the person will, test the weakest assumption or boundary case nobody "
+    "tried yet, and fix what actually breaks or confuses. Do not invent busywork or redo already verified parts.",
 )
-AFTER_CHECK = " If this check led to a change, end with continue. Say done only if you looked properly and found nothing worth changing."
+AFTER_CHECK = " If this check found a real bug or gap and changed the result, end with continue. If nothing real needed changing, end with done — do not invent busywork."
 FINISH = (
     "Start nothing new. Bring everything into a whole, working state, take back what is half done, then write the final answer to the person. It must be "
     "complete on its own, because the messages between rounds are easy to miss: the result first, then what was done, how it was checked, and what is "
@@ -93,6 +90,34 @@ _MINUTES = r"(?P<m>\d{1,4})\s*(?:minutes?|mins?|min|m|минут[аы]?|мин|�
 _TIME = re.compile(rf"\s*(?:{_HOURS}(?:\s*{_MINUTES})?|{_MINUTES.replace('P<m>', 'P<only>')})(?=[\s.,:;]|\Z)[.,:;]?\s*", re.I)
 _LIMIT = re.compile(r"hit your .{0,30}limit|usage limit|rate.?limit|quota|resource.?exhausted", re.I)
 _RESETS = re.compile(r"resets (\d{1,2})(?::(\d{2}))?\s*(am|pm) \(UTC\)", re.I)
+_WRAP_CHECK_RE = re.compile(
+    r"\b(?:done|nothing\s+(?:left|more|to\s+change)|no\s+changes?|all\s+(?:done|good|checked|verified|passed)|ready|complete[d]?|"
+    r"verify|verified|re-?check|final\s+check|wrap\s+up|finish|готово|ничего\s+не\s+меня|вс[её]\s+проверен|проверить|перепроверить|проверка|завершить|финал)\b",
+    re.I,
+)
+
+
+def _norm_note(note: str) -> str:
+    return re.sub(r"[^\w]+", " ", (note or "").lower()).strip()
+
+
+def _similar_note(norm: str, recent: list[str]) -> bool:
+    if not norm:
+        return False
+    words_a = set(norm.split())
+    for prev in recent:
+        if norm == prev:
+            return True
+        words_b = set(prev.split())
+        if words_a and words_b and len(words_a & words_b) / len(words_a | words_b) >= SIMILAR_JACCARD:
+            return True
+    return False
+
+
+def _is_stagnant_note(norm: str, recent: list[str], checks: int) -> bool:
+    if _similar_note(norm, recent):
+        return True
+    return checks > 0 and (not norm or (len(norm.split()) <= 6 and bool(_WRAP_CHECK_RE.search(norm))))
 
 
 def duration(text: str) -> tuple[int | None, str]:
@@ -245,8 +270,8 @@ def heard(chat, text: str) -> None:
             goal = run["goal"]
         _change({"id": uuid.uuid4().hex, "sid": sid, "owner": chat.meta.get("owner") or "", "login": chat.meta.get("login") or "",
                  "title": str(chat.meta.get("title") or ""), "goal": goal[:GOAL_CHARS], "seconds": seconds, "started": now, "deadline": now + seconds,
-                 "state": "work", "why": None, "note": "", "until": None, "left": 0, "round": 1, "checks": 0, "fails": 0, "asked": 0, "cut": False,
-                 "early": False, "lost": False, "rev": (run or {}).get("rev", 0)}, chat)
+                 "state": "work", "why": None, "note": "", "until": None, "left": 0, "round": 1, "checks": 0, "total_checks": 0, "stagnant": 0,
+                 "seen_notes": [], "fails": 0, "asked": 0, "cut": False, "early": False, "lost": False, "rev": (run or {}).get("rev", 0)}, chat)
     elif run and run["state"] == "over":
         forget(sid)
         chat.emit({"type": "agent_state", "sid": chat.session_id})
@@ -261,7 +286,7 @@ def _hold(run: dict, chat, why: str, note: str = "", until: float | None = None)
 
 def _go_on(run: dict, chat, **fields) -> None:
     left = max(run["left"], 2 * wrap_time(run)) if run["state"] == "hold" else run["deadline"] - time.time()
-    _change(run, chat, **{"state": "work", "why": None, "note": "", "until": None, "deadline": time.time() + left, "asked": 0, "cut": False, "fails": 0, **fields})
+    _change(run, chat, **{"state": "work", "why": None, "note": "", "until": None, "deadline": time.time() + left, "asked": 0, "cut": False, "fails": 0, "stagnant": 0, **fields})
 
 
 def _over(run: dict, chat) -> None:
@@ -332,16 +357,42 @@ def _judge(run: dict, chat) -> str | None:
         _hold(run, chat, "question", note)
         _call(run, chat, "Question: " + note if note else "The agent needs your answer to go on")
         return None
-    if state == "rest" or (state is None and chat.background):
+    helpers = getattr(chat, "helpers", None)
+    live_helpers = bool(helpers) if helpers is not None else bool(getattr(chat, "background", None))
+    if state == "rest" or (state is None and live_helpers):
         _change(run, chat, state="rest", why="wait", note=note, until=now + min(REST_MAX, max(1, minutes or REST_USUAL)) * MINUTE)
         return None
+    checks = run.get("checks", 0)
+    total_checks = run.get("total_checks", 0)
+    stagnant = run.get("stagnant", 0)
+    seen_notes = list(run.get("seen_notes") or [])
+    norm = _norm_note(note)
     if state == "done":
-        if run["checks"] >= checks_needed(run):
+        max_checks = checks_needed(run) + 2
+        if checks >= checks_needed(run) or total_checks >= max_checks:
             run["early"] = True
             return "final"
-        run["checks"] += 1
+        if norm:
+            seen_notes = (seen_notes + [norm])[-NOTE_HISTORY:]
+        run["checks"] = checks + 1
+        run["total_checks"] = total_checks + 1
+        run["seen_notes"] = seen_notes
+        run["note"] = note
         return "check"
-    run["checks"], run["note"] = 0, note
+    if _is_stagnant_note(norm, seen_notes, checks):
+        stagnant += 1
+        run["stagnant"] = stagnant
+        run["note"] = note
+        if stagnant >= STAGNANT_MAX:
+            run["early"] = True
+            return "final"
+        return "continue"
+    if norm:
+        seen_notes = (seen_notes + [norm])[-NOTE_HISTORY:]
+    run["checks"] = max(0, checks - 1)
+    run["stagnant"] = 0
+    run["seen_notes"] = seen_notes
+    run["note"] = note
     return "continue"
 
 
@@ -533,7 +584,7 @@ def build_router() -> APIRouter:
                 raise HTTPException(409, "Persistent mode works for 24 hours at most")
             fields = {"left": run["left"] + more} if run["state"] == "hold" else {"deadline": run["deadline"] + more}
             if run["state"] == "final" and not run["cut"]:
-                fields.update(state="work", asked=0, early=False, checks=0, why=None)
+                fields.update(state="work", asked=0, early=False, checks=0, total_checks=0, stagnant=0, why=None)
             _change(run, chat, seconds=run["seconds"] + more, **fields)
         else:
             await asyncio.to_thread(limits.check)

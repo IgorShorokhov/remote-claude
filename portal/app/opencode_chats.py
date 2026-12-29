@@ -224,7 +224,7 @@ async def save_upload(root: Path, request: Request, name: str) -> dict:
     temp, size = place / (".upload-" + uuid.uuid4().hex), 0
     try:
         with open(temp, "wb") as stream:
-            async for chunk in request.stream():
+            async for chunk in uploads.arriving(request):
                 size += len(chunk)
                 if size > UPLOAD_MAX:
                     raise HTTPException(413, "File is too large (max 250 MB)")

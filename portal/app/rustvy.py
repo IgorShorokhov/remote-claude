@@ -686,6 +686,10 @@ def build_router():
         # stream() is a generator of chunks; a plain Response would try to .encode() it whole.
         return StreamingResponse(outbox.stream(fd, size), media_type=outbox.media_type(name), headers=outbox.headers(name, size))
 
+    @router.get('/chats/{sid}/uploads/raw')
+    async def upload_progress(sid: str, upload: str = Query(..., max_length=36)):
+        return uploads.received(upload)
+
     @router.post('/chats/{sid}/uploads/raw', status_code=201)
     async def upload(sid: str, request: Request, name: str = Query(..., max_length=200)):
         with database() as db:
@@ -708,7 +712,7 @@ def build_router():
         temp, size = place / ('.upload-' + uuid.uuid4().hex), 0
         try:
             with open(temp, 'wb') as stream:
-                async for chunk in request.stream():
+                async for chunk in uploads.arriving(request):
                     size += len(chunk)
                     if size > UPLOAD_MAX:
                         raise HTTPException(413, 'File is too large (max 250 MB)')

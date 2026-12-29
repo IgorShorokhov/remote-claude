@@ -530,11 +530,16 @@ def build_router(history: HistoryIndex) -> APIRouter:
         size, done = 0, False
         try:
             with os.fdopen(fd, "wb") as stream:
-                async for chunk in request.stream():
+                held = bytearray()
+                async for chunk in uploads.arriving(request):
                     size += len(chunk)
                     if size > limit:
                         raise HTTPException(413, "File is too large (max 250 MB)")
-                    await asyncio.to_thread(stream.write, chunk)
+                    held += chunk
+                    if len(held) >= uploads.WRITE_BYTES:
+                        await asyncio.to_thread(stream.write, held)
+                        held = bytearray()
+                await asyncio.to_thread(stream.write, held)
             if declared is not None and size != int(declared):
                 raise HTTPException(400, "Upload was interrupted")
             try:
@@ -549,6 +554,10 @@ def build_router(history: HistoryIndex) -> APIRouter:
                     os.unlink(part)
                 except OSError:
                     pass
+
+    @r.get("/api/uploads/raw")
+    async def upload_progress(upload: str = Query(..., max_length=36)):
+        return uploads.received(upload)
 
     @r.get("/api/sessions/{name}/files")
     async def file_tree(name: str, path: str = Query("", max_length=4096)):
@@ -645,6 +654,15 @@ def build_router(history: HistoryIndex) -> APIRouter:
     async def helpers_awake(sid: str) -> bool:
         return (await asyncio.to_thread(chat_lifecycle.load)).get(sid, {}).get("awake") is not False
 
+    def helpers_since(sid: str) -> float:
+        """Helpers of an earlier task leave the screen an hour after their end, but never in the middle of the work they were called for."""
+        chat = next((c for c in agentctl.hub.visible() if sid in (c.meta.get("sid"), c.session_id)), None)
+        hour = time.time() - agents_view.RECENT
+        try:
+            return min(hour, float(chat.meta.get("last_used") or hour)) if chat is not None and chat.working else hour
+        except (TypeError, ValueError):
+            return hour
+
     @r.get("/api/history/{sid}/agents")
     async def chat_helpers(sid: str):
         path = await helpers_of(sid, allow_empty=True)
@@ -652,7 +670,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         if path is None and not acp:
             return {"agents": [], "total": 0}
         agents = await asyncio.to_thread(agents_view.listing, path, acp=acp, awake=await helpers_awake(sid))
-        return {"agents": agents, "total": await asyncio.to_thread(agents_view.total, path, acp)}
+        return agents_view.recent({"agents": agents, "total": await asyncio.to_thread(agents_view.total, path, acp)}, helpers_since(sid))
 
     @r.get("/api/history/{sid}/swarm")
     async def chat_swarm(sid: str):
@@ -660,7 +678,7 @@ def build_router(history: HistoryIndex) -> APIRouter:
         acp = await helper_acp(sid)
         if path is None and not acp:
             return {"agents": [], "total": 0, "messages": [], "now": time.time()}
-        return await asyncio.to_thread(agents_view.swarm, path, acp=acp, awake=await helpers_awake(sid))
+        return agents_view.recent(await asyncio.to_thread(agents_view.swarm, path, acp=acp, awake=await helpers_awake(sid)), helpers_since(sid))
 
     @r.get("/api/history/{sid}/agents/{agent}")
     async def chat_helper(sid: str, agent: str):

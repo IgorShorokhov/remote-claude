@@ -30,6 +30,10 @@ def state_event(chat):
              "prompt": bool(chat.requests), "compacting": bool(chat.compacting)}
     if chat.compacting and chat.compact_info:
         event["compact"] = chat.compact_info
+    helpers = getattr(chat, "helpers", None) or set()
+    # Work that goes on while the main agent is silent: without it the page would call the plan paused.
+    event["helpers"] = len(helpers)
+    event["commands"] = len((getattr(chat, "background", None) or set()) - helpers)
     event["switch"] = chat.switch_view()
     event["queue"] = chat_queue.view(chat_queue.chat_sid(chat))
     event["persistent"] = persistent.view(chat_queue.chat_sid(chat))
@@ -90,6 +94,7 @@ async def bridge(ws: WebSocket, name: str) -> None:
                 if previews:
                     await ws.send_json({"v": 1, "type": "code_events", "events": previews})
                 if events:
+                    events = [event for event in events if event.get("type") != "agent_state"]
                     events.append(state_event(chat))
                     await ws.send_json({"v": 1, "type": "code_events", "events": events})
                 if previews and chat.busy:

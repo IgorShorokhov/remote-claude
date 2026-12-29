@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import config, fsroots, identity, limits, opencode_chats, opencode_client, outbox, personal, rustvy, users
+from . import config, fsroots, identity, limits, opencode_chats, opencode_client, outbox, personal, rustvy, uploads, users
 from .transcript import status as transcript_status
 
 
@@ -418,6 +418,10 @@ def build_router() -> APIRouter:
         with database() as db:
             row = get_chat(db, sid)
         return opencode_chats.stream_outbox(workspace(row), name)
+
+    @router.get("/chats/{sid}/uploads/raw")
+    async def upload_progress(sid: str, upload: str = Query(..., max_length=36)):
+        return uploads.received(upload)
 
     @router.post("/chats/{sid}/uploads/raw", status_code=201)
     async def upload(sid: str, request: Request, name: str = Query(..., max_length=200)):

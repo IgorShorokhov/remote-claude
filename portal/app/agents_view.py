@@ -12,6 +12,8 @@ from . import config
 
 AGENT_ID = re.compile(r"agent-([A-Za-z0-9_-]{1,64})")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+BODY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
+MULTI_NL_RE = re.compile(r"\n{3,}")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 TEAM_KEYS = ("teamName", "team_name", "teammateId", "teammateName")
 AGY_SPAWN_TOOLS = ("invoke_subagent", "run_workflow")
@@ -21,8 +23,10 @@ TRUNCATED_RE = re.compile(r"\n<truncated \d+ bytes>$")
 KEPT_AGENTS = 60
 KEPT_STEPS = 80
 KEPT_MESSAGES = 120
+RECENT = 60 * 60
 MESSAGE_TEXT = 700
-MESSAGE_TOOLS = ("SendMessage",)
+REPORT_TOOL = "SubagentHandback"
+MESSAGE_TOOLS = ("SendMessage", REPORT_TOOL)
 TEXT_MAX = 6000
 FILE_MAX = 8 * 1024 * 1024
 META_MAX = 65536
@@ -43,6 +47,15 @@ def _clean(value, limit: int) -> str:
     if value is None:
         return ""
     return " ".join(CONTROL_RE.sub(" ", str(value)).split())[:limit]
+
+
+def _clean_body(value, limit: int) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    text = BODY_CONTROL_RE.sub("", text)
+    lines = [line.rstrip(" ") for line in text.split("\n")]
+    return MULTI_NL_RE.sub("\n\n", "\n".join(lines)).strip()[:limit]
 
 
 def _open_regular(path: str | Path):
@@ -149,7 +162,9 @@ def _parsed(name: str, modified: int, size: int) -> dict:
             content = message.get("content")
         except (ValueError, AttributeError, TypeError, RecursionError):
             continue
-        said = row.get("type") == "assistant" and not (isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "tool_use" for p in content))
+        calls = [p for p in content if isinstance(p, dict) and p.get("type") == "tool_use"] if isinstance(content, list) else []
+        report = next((_text(p["input"].get("message")) for p in calls if p.get("name") == REPORT_TOOL and isinstance(p.get("input"), dict)), "")
+        said = row.get("type") == "assistant" and (bool(report) or not calls)
         asked = row.get("type") == "user" and bool(_text(content))
         if row.get("type") in ("user", "assistant"):
             waiting = row["type"] == "assistant" and not said
@@ -159,7 +174,7 @@ def _parsed(name: str, modified: int, size: int) -> dict:
         elif row.get("type") == "assistant":
             if isinstance(message.get("model"), str) and not message["model"].startswith("<"):
                 model = message["model"]
-            result = _text(content) or result
+            result = report or _text(content) or result
             if isinstance(content, list):
                 steps += [_step(p) for p in content if isinstance(p, dict) and p.get("type") == "tool_use"]
     return {"task": task[:TEXT_MAX], "result": result[:TEXT_MAX], "model": model, "steps": steps[-KEPT_STEPS:], "step_count": len(steps), "waiting": waiting, **clock.fields()}
@@ -178,7 +193,7 @@ def _message_text(data: dict) -> str:
         if isinstance(value, dict):
             value = value.get("text") or value.get("content") or value.get("message")
         if isinstance(value, str):
-            cleaned = _clean(value, MESSAGE_TEXT)
+            cleaned = _clean_body(value, MESSAGE_TEXT)
             if cleaned:
                 return cleaned
     return ""
@@ -188,7 +203,7 @@ def _message_text(data: dict) -> str:
 def _sent_cached(name: str, modified: int, size: int) -> tuple[tuple[str, str, float], ...]:
     found = []
     for raw in _read_tail(name, FILE_MAX):
-        if b"SendMessage" not in raw:
+        if not any(tool.encode() in raw for tool in MESSAGE_TOOLS):
             continue
         try:
             row = json.loads(raw)
@@ -201,7 +216,7 @@ def _sent_cached(name: str, modified: int, size: int) -> tuple[tuple[str, str, f
             data = part.get("input") if isinstance(part, dict) and part.get("type") == "tool_use" and part.get("name") in MESSAGE_TOOLS else None
             if not isinstance(data, dict):
                 continue
-            to = data.get("to") or data.get("recipient") or data.get("target")
+            to = "main" if part["name"] == REPORT_TOOL else data.get("to") or data.get("recipient") or data.get("target")
             text = _message_text(data)
             if text:
                 found.append((_clean(to or "everyone", 80) or "everyone", text, _seconds(row.get("timestamp"))))
@@ -354,7 +369,7 @@ def _agy_parsed(name: str, modified: int, size: int) -> dict:
                     elif tname == "send_message":
                         recipient = _unquote(args.get("Recipient") or args.get("recipient") or args.get("to") or "")
                         msg = _unquote(args.get("Message") or args.get("message") or args.get("content") or args.get("text") or "")
-                        cleaned = _clean(msg, MESSAGE_TEXT)
+                        cleaned = _clean_body(msg, MESSAGE_TEXT)
                         if cleaned:
                             to_raw = recipient.strip() if isinstance(recipient, str) else ""
                             sent.append((to_raw, cleaned, at))
@@ -609,7 +624,7 @@ def messages(transcript: Path | None, acp: str | None = None, brain_dir: Path | 
         out += _sent(transcript, "main")
         for path in _files(transcript):
             meta = _meta(path)
-            sender = _clean(meta.get("description") or meta.get("agentType") or path.stem.removeprefix("agent-"), 80) or "helper"
+            sender = _clean(meta.get("name") or meta.get("description") or meta.get("agentType") or path.stem.removeprefix("agent-"), 80) or "helper"
             out += _sent(path, sender)
     out += _agy_messages(acp, brain_dir)
     out.sort(key=lambda m: m["at"])
@@ -653,6 +668,12 @@ def _all_files(transcript: Path) -> list[tuple[Path, float]]:
     return found
 
 
+def newest(transcript: Path) -> float:
+    """When any helper of the chat last wrote something; 0 for a chat without helpers."""
+    found = _all_files(transcript)
+    return found[-1][1] if found else 0.0
+
+
 def _files_with_mtime(transcript: Path) -> list[tuple[Path, float]]:
     return _all_files(transcript)[-KEPT_AGENTS:]
 
@@ -691,7 +712,7 @@ def _state(path: Path, meta: dict, work: dict, mtime: float, now: float) -> str:
 
 def _role(workflow: bool, meta: dict) -> str:
     """An agent works on its own beside the chat (a member of a workflow or a teammate); a subagent does one errand for whoever called it."""
-    return "agent" if workflow or any(meta.get(key) for key in TEAM_KEYS) else "subagent"
+    return "agent" if workflow or any(meta.get(key) for key in ("name", *TEAM_KEYS)) else "subagent"
 
 
 def _summary(path: Path, now: float, mtime: float, work: dict) -> dict:
@@ -700,7 +721,7 @@ def _summary(path: Path, now: float, mtime: float, work: dict) -> dict:
     workflow = "workflows" in path.parts
     call = meta.get("toolUseId")
     return {"id": name[1] if name else path.stem, "title": _clean(meta.get("description"), 200) or _clean(work["task"], 80),
-            "type": _clean(meta.get("agentType"), 80), "workflow": workflow, "role": _role(workflow, meta),
+            "name": _clean(meta.get("name"), 80), "type": _clean(meta.get("agentType"), 80), "workflow": workflow, "role": _role(workflow, meta),
             "call": call if isinstance(call, str) else "", "state": _state(path, meta, work, mtime, now)}
 
 
@@ -762,3 +783,15 @@ def swarm(transcript: Path | None, now=None, acp: str | None = None, brain_dir: 
     now = time.time() if now is None else now
     return {"agents": listing(transcript, now, acp=acp, brain_dir=brain_dir, awake=awake), "total": total(transcript, acp, brain_dir),
             "messages": messages(transcript, acp=acp, brain_dir=brain_dir), "now": now}
+
+
+def recent(found: dict, since: float) -> dict:
+    """The helpers of the present work: the ones that work now or ended after `since`. The records of the older ones stay on the disk, and a
+    card in the feed still opens them."""
+    rows = [row for row in found["agents"] if row["state"] == "running" or (row.get("updated") or 0.0) >= since]
+    if len(rows) == len(found["agents"]):
+        return found
+    out = {**found, "agents": rows, "total": len(rows)}
+    if "messages" in found:
+        out["messages"] = [m for m in found["messages"] if m["at"] >= since]
+    return out

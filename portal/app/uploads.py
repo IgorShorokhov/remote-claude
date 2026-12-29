@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import fsroots
+from . import fsroots, users
 
 MAX_BYTES = 5 * 1024 * 1024
 RAW_MAX_BYTES = 250 * 1024 * 1024
@@ -17,6 +17,8 @@ PRUNE_AGE = 7 * 24 * 3600
 PART_AGE = 24 * 3600
 PART_PREFIX = ".upload-"
 FOLDER = "attachments"
+UPLOAD_ID = re.compile(r"[0-9a-f-]{36}")
+WRITE_BYTES = 1024 * 1024
 NAME_RE = re.compile(r"[^\w.\- ()]+", re.UNICODE)
 
 
@@ -25,6 +27,29 @@ class UploadError(Exception):
         super().__init__(detail)
         self.status = status
         self.detail = detail
+
+
+_arriving: dict[tuple[str, str], int] = {}
+
+
+async def arriving(request):
+    """The request body, with the bytes that have reached the server counted for received()."""
+    key = (users.login.get(), request.query_params.get("upload") or "")
+    counted = UPLOAD_ID.fullmatch(key[1]) is not None and key not in _arriving
+    if counted:
+        _arriving[key] = 0
+    try:
+        async for chunk in request.stream():
+            if counted:
+                _arriving[key] += len(chunk)
+            yield chunk
+    finally:
+        if counted:
+            _arriving.pop(key, None)
+
+
+def received(upload):
+    return {"received": _arriving.get((users.login.get(), upload))}
 
 
 def clean_name(name):

@@ -437,6 +437,10 @@ def build_router():
             raise HTTPException(503, 'Configuration storage unavailable') from None
         return {'ok': True}
 
+    @router.get('/chats/{sid}/uploads/raw')
+    async def upload_progress(sid: str, upload: str = Query(..., max_length=36)):
+        return uploads.received(upload)
+
     @router.post('/chats/{sid}/uploads/raw', status_code=201)
     async def upload(sid: str, request: Request, name: str = Query(..., max_length=200)):
         def known():
@@ -455,7 +459,7 @@ def build_router():
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         size = 0
         try:
-            async for chunk in request.stream():
+            async for chunk in uploads.arriving(request):
                 size += len(chunk)
                 if size > UPLOAD_MAX:
                     raise HTTPException(413, 'File is too large (max 250 MB)')

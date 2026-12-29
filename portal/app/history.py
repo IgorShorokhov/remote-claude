@@ -42,10 +42,16 @@ _ROUND_RE = re.compile(r'\A\s*<portal-round n="(\d{1,5})" kind="([a-z]{1,12})" l
 _ANSWER_RE = re.compile(r'\A\s*<portal-answer state="(allowed|declined|failed)" title="([^"]{0,900})">')
 
 
+_WATCH_RE = re.compile(r'\A\s*<portal-watch kind="([a-z]{1,12})" count="(\d{1,3})">')
+_TELL_TAG_RE = re.compile(r"</?portal-tell>|</?portal-t(?:e(?:ll?)?)?\Z")
+
+
 def visible(text: str, live: bool = False) -> str:
     """An answer without that line; while the answer is still being written, without its beginning too."""
     if "<portal-next" in text:
         text = _NEXT_RE.sub("\n\n", text).strip()
+    if "portal-t" in text:
+        text = _TELL_TAG_RE.sub("", text).strip()
     return _NEXT_BEGUN_RE.sub("", text) if live and "<" in text[-200:] else text
 
 
@@ -65,6 +71,9 @@ def round_of(text: str) -> dict:
     answer = _ANSWER_RE.match(text)
     if answer:
         return {"answer": answer[1], "about": html.unescape(answer[2])}
+    watch = _WATCH_RE.match(text)
+    if watch:
+        return {"round": 1, "step": "watch", "left": int(watch[2])}
     match = _ROUND_RE.match(text)
     return {"round": int(match[1]), "step": match[2], "left": int(match[3])} if match else {}
 

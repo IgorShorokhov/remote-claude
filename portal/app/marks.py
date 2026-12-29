@@ -71,7 +71,7 @@ def of(uid: str) -> dict[str, str]:
             continue
         if chat.requests:
             out[sid] = "asks"
-        elif chat.working or persistent.quiet(chat) or getattr(chat, "waiting", None) is not None:
+        elif chat.working or persistent.quiet(chat) or getattr(chat, "waiting", None) is not None or getattr(chat, "helpers", None):
             out[sid] = "works"
     return out
 

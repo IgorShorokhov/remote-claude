@@ -34,7 +34,7 @@ ORCHESTRATION = (
     "subagent commands rather than one long pass, and say in one plain sentence what you start and its scope. "
     "Report in plain words what each helper did."
 )
-PLAN = identity.PLAN_RULE.replace("TaskCreate and TaskUpdate", "update_steps").replace(", with activeForm for the running step", "")
+PLAN = identity.PLAN_RULE.replace("TaskCreate and TaskUpdate", "update_steps").replace(", with activeForm for the running step", "").replace(" When helpers work side by side, set each running step's owner to the helper's name (yours stays without one).", "")
 TOOL_NAMES = (
     "The rules, instructions and skills of this server are written for Claude Code and apply to you in full. Read its tool names as yours: "
     "Bash is run_command, Read is read_file, Write is write_file, Edit is edit_file, Grep and Glob are run_command with grep or find, "
@@ -233,7 +233,7 @@ def mcp_servers(who=None, picture=""):
         return []
     return [{"name": name, "command": spec["command"], "args": spec.get("args", []),
              "env": [{"name": k, "value": v} for k, v in {**(spec.get("env") or {}), **({"PORTAL_PICTURE_FILE": picture} if picture else {})}.items()]}
-            for name, spec in raw.items() if "command" in spec]
+            for name, spec in raw.items() if "command" in spec and name != "yadisk"]
 
 
 def session_meta(who, servers, task_scale=None, picture=""):
@@ -290,6 +290,19 @@ def system_prompt(who, task_scale=None, ready=(), picture=""):
 
 def stamp():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def failure_text(error, owner):
+    error = error or {}
+    raw = json.dumps(error)
+    if "Verify your account" not in raw and "VALIDATION_REQUIRED" not in raw:
+        return "agy could not complete this request. " + str(error.get("message") or "")[:400]
+    text = ("Google просит подтвердить аккаунт Antigravity, до этого Gemini не отвечает.\n"
+            "Google asks to verify the Antigravity account; Gemini will not answer until then.")
+    link = re.search(r"https://accounts\.google\.com/[^\s\"'<>\\)]+", raw)
+    if owner and link:
+        text += f"\n\n[Подтвердить аккаунт · Verify the account]({link[0]})"
+    return text
 
 
 class History:
@@ -354,8 +367,8 @@ class History:
     def user(self, text):
         self.add("user", {"role": "user", "content": text})
 
-    def assistant(self, parts, model, usage=None, stop=None):
-        message = {"role": "assistant", "model": model or "agy", "content": parts, "stop_reason": stop}
+    def assistant(self, parts, model, usage=None, stop=None, mid=None):
+        message = {"role": "assistant", "model": model or "agy", "content": parts, "stop_reason": stop, **({"id": mid} if mid else {})}
         if usage:
             message["usage"] = usage
         self.add("assistant", message)
@@ -437,6 +450,8 @@ class AgyChat(agentctl.Chat):
             self.rid = message["id"]
         method = message.get("method")
         if method == "session/prompt":
+            if self.text.strip() or self.thought.strip():
+                self.flush(keep_history=keep_history)
             self.busy = True
             self.ending = None
             self.last_activity = time.time()
@@ -460,8 +475,12 @@ class AgyChat(agentctl.Chat):
             self.turn_id = found[1] if found else uuid.uuid4().hex
             self.taken.append(self.turn_id)
             self.prompt_id = message.get("id")
+            is_compact = re.match(r"^/compact(?:\s|$)", text.lstrip()) is not None
+            if is_compact and self.compact_info is None:
+                self.compacting = True
+                self.compact_info = {"why": "switch" if self.switch else "manual", "since": time.time()}
             history = self.history() if keep_history else None
-            if history and not text.startswith("/compact"):
+            if history and not is_compact:
                 history.user(text)
             self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
         elif method is None and "result" in message and self.requests.pop(message.get("id"), None) is not None:
@@ -501,12 +520,17 @@ class AgyChat(agentctl.Chat):
                        "cache_read_input_tokens": (usage or {}).get("cachedReadTokens", 0), "cache_creation_input_tokens": 0} if usage else None
             if counted is not None and type(usage.get("used")) is int and usage["used"] > 0:
                 counted["context_tokens"] = usage["used"]
-            history.assistant(parts, self.current_model, counted, "end_turn" if final else None)
+            history.assistant(parts, self.current_model, counted, "end_turn" if final else None, self.words_id())
         self.emit({"type": "transcript_ready", "sid": self.session_id, "turn_id": self.turn_id})
+
+    def words_id(self):
+        return f"{self.stream}-{self.part}"
 
     def update(self, u, keep_history):
         self._writing = keep_history
         kind = u.get("sessionUpdate")
+        if kind in ("tool_call", "tool_call_update") and agentctl.transcript.AGY_HELPER_CALL_RE.match(str(u.get("toolCallId"))):
+            return
         if kind == "agent_message_chunk":
             part = (u.get("content") or {}).get("text")
             if isinstance(part, str):
@@ -515,16 +539,21 @@ class AgyChat(agentctl.Chat):
                 self.text += part
                 self.blocks[0] = self.text
                 self.preview = {"type": "terminal_preview", "sid": self.session_id, "turn_id": self.turn_id, "stream_id": self.stream,
-                                "part_id": f"part-{self.part}", "split": False, "text": agentctl.transcript.visible(self.text, live=True), "cols": 400, "source": "agent"}
+                                "part_id": f"part-{self.part}", "split": False, "text": agentctl.transcript.visible(self.text, live=True), "cols": 400, "source": "agent",
+                                "mid": self.words_id()}
                 self.preview_version += 1
                 self.wake()
         elif kind == "agent_thought_chunk":
             part = (u.get("content") or {}).get("text")
             if isinstance(part, str):
                 self.busy = True
+                if self.text.strip():
+                    self.flush(keep_history=keep_history)
+                    self.preview = None
+                    self.part += 1
                 self.thought += part
                 self.thinking_preview = {"type": "thinking_preview", "sid": self.session_id, "turn_id": self.turn_id, "stream_id": self.stream,
-                                         "part_id": f"part-{self.part}", "text": self.thought, "done": False, "tokens": 0}
+                                         "part_id": f"part-{self.part}", "text": self.thought, "done": False, "tokens": 0, "mid": self.words_id()}
                 self.thinking_version += 1
                 self.wake()
         elif kind == "tool_call":
@@ -592,7 +621,7 @@ class AgyChat(agentctl.Chat):
         if failed:
             self.flush(keep_history=keep_history)
             if history:
-                history.error("agy could not complete this request. " + str((message["error"] or {}).get("message") or "")[:400])
+                history.error(failure_text(message["error"], self.meta.get("sender") == identity.OWNER))
         else:
             self.flush(final=stop != "cancelled", usage=usage, keep_history=keep_history)
             if stop == "cancelled" and history:
@@ -877,6 +906,8 @@ class AgyChat(agentctl.Chat):
         compacted = False
         if model is not None and model != current and await asyncio.to_thread(self._should_compact_before_switch, current, model):
             compacted = await self._compact_for_switch()
+            model, effort = self._wanted(model, effort)
+            target = model or current
         self._stage("switching")
         confirmed_effort = await self.configure(model if model is not None else None, effort, strict=True)
         if model is not None:

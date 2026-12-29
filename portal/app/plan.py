@@ -60,6 +60,8 @@ class Plan:
                 del self.steps[number]
             else:
                 self.write(step, given.get("subject"), given.get("activeForm") or given.get("active_form"), given.get("description"), given.get("status"), ts)
+                if isinstance(given.get("owner"), str):
+                    step["who"] = given["owner"].strip()[:40]
             self.rev += 1
         elif name == "TodoWrite" and isinstance(given.get("todos"), list):
             rows = [r for r in given["todos"] if isinstance(r, dict) and isinstance(r.get("content"), str) and r["content"].strip()]

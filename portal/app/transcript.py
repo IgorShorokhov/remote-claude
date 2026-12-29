@@ -28,6 +28,8 @@ EVENT_READ = 256 * 1024
 INTERRUPT = "[Request interrupted by user"
 AGENT_TOOLS = ("Agent", "Task", "invoke_subagent", "run_workflow")
 TURN_READ = 32 << 20
+AGY_HELPER_CALL_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:call_")
+NOTICE_AGENT_RE = re.compile(r'<summary>\s*Agent "([^"\n]{1,200})"')
 TOOL_USE_ID_RE = re.compile(r"<tool-use-id>\s*([^<\s]{1,200})\s*</tool-use-id>")
 NOTICE_STATUS_RE = re.compile(r"<status>\s*([a-z_]{1,40})\s*</status>")
 NOTICE_DURATION_RE = re.compile(r"<duration_ms>\s*(\d{1,12})\s*</duration_ms>")
@@ -117,7 +119,22 @@ def _notice(text: str) -> dict:
     duration = NOTICE_DURATION_RE.search(text)
     if duration:
         out["duration_ms"] = int(duration.group(1))
+    name = NOTICE_AGENT_RE.search(text)
+    if name:
+        out["from"] = name.group(1)
     return out
+
+
+def _woken(d: dict, content, ts: str | None) -> list[dict] | None:
+    """A message that no person wrote (a teammate, the end of background work) starts a turn; None for the words of a person."""
+    origin = d.get("origin")
+    if d.get("type") != "user" or not isinstance(origin, dict) or origin.get("kind") in (None, "human"):
+        return None
+    text = _tool_text(content)
+    if not text.strip() or round_of(text):
+        return None
+    sender = next((origin[key] for key in ("name", "from") if isinstance(origin.get(key), str) and origin[key].strip()), "")
+    return [{"kind": "wake", "id": f"{d.get('uuid') or ''}:0", "ts": ts, **_notice(text), **({"from": sender.strip()[:80]} if sender else {})}]
 
 
 def _round(text: str) -> dict:
@@ -156,10 +173,15 @@ def queued_prompt(d: dict, ts: str | None) -> list[dict]:
 
 
 def entries(d: dict) -> list[dict]:
-    if not isinstance(d, dict) or d.get("isSidechain") or d.get("isMeta") or d.get("isCompactSummary"):
+    if not isinstance(d, dict) or d.get("isSidechain") or d.get("isCompactSummary"):
         return []
     kind = d.get("type")
     ts = d.get("timestamp") if isinstance(d.get("timestamp"), str) else None
+    woken = _woken(d, d["message"].get("content"), ts) if isinstance(d.get("message"), dict) else None
+    if woken is not None:
+        return woken
+    if d.get("isMeta"):
+        return []
     if kind == "attachment":
         return queued_prompt(d, ts)
     if kind == "system" and d.get("subtype") == "compact_boundary":
@@ -211,21 +233,26 @@ def entries(d: dict) -> list[dict]:
                 elif text.lstrip().startswith("<task-notification>"):
                     out.append({"kind": "wake", "id": f"{uid}:{i}", "ts": ts, **_notice(text)})
             elif part.get("type") == "tool_result":
+                if d.get("version") == "agy" and AGY_HELPER_CALL_RE.match(str(part.get("tool_use_id"))):
+                    continue
                 out.append({"kind": "tool_result", "tool_id": str(part.get("tool_use_id") or ""),
                             "text": _tool_text(part.get("content")),
                             "error": bool(part.get("is_error")), "ts": ts, **_agent_result(d, results)})
         return out
     if not isinstance(content, list):
         return []
+    mid = {"mid": msg["id"][:120]} if isinstance(msg.get("id"), str) and msg["id"] else {}
     for i, part in enumerate(content):
         if not isinstance(part, dict):
             continue
         if part.get("type") == "text" and isinstance(part.get("text"), str) and part["text"].strip():
             shown = visible(part["text"])
-            out.append({"kind": "assistant", "id": f"{uid}:{i}", "text": shown, "ts": ts} if shown else {"kind": "turn_end", "id": f"{uid}:{i}", "ts": ts})
+            out.append({"kind": "assistant", "id": f"{uid}:{i}", "text": shown, "ts": ts, **mid} if shown else {"kind": "turn_end", "id": f"{uid}:{i}", "ts": ts})
         elif part.get("type") == "thinking" and isinstance(part.get("thinking"), str) and part["thinking"].strip():
-            out.append({"kind": "thinking", "id": f"{uid}:{i}", "text": part["thinking"].strip(), "ts": ts})
+            out.append({"kind": "thinking", "id": f"{uid}:{i}", "text": part["thinking"].strip(), "ts": ts, **mid})
         elif part.get("type") == "tool_use":
+            if d.get("version") == "agy" and AGY_HELPER_CALL_RE.match(str(part.get("id"))):
+                continue
             name, given = str(part.get("name") or "Tool"), part.get("input")
             if d.get("version") == "agy":
                 name, given = agy_words.spoken(name, given)
@@ -296,6 +323,41 @@ def last_event(path, fallback):
         except (ValueError, AttributeError, TypeError, RecursionError):
             continue
     return fallback
+
+
+COMPACT_ECHO = ("<command-name>/compact</command-name>", "<local-command-stdout>Compacted", "<local-command-stderr>Error during compaction")
+
+
+def _spoken(record) -> bool:
+    """A word of the person, of Claude or of a tool. A compaction writes its own records, and they are nobody's activity."""
+    if not isinstance(record, dict) or record.get("type") not in ("user", "assistant") or record.get("isMeta") or record.get("isCompactSummary"):
+        return False
+    content = (record.get("message") or {}).get("content") if isinstance(record.get("message"), dict) else None
+    return not (isinstance(content, str) and content.lstrip().startswith(COMPACT_ECHO))
+
+
+def last_spoken(path, fallback):
+    """Time of the newest message or answer. Compacting a quiet chat does not make it active, so it does not move this time."""
+    for reach in (EVENT_READ, CONTEXT_READ):
+        try:
+            with open(path, 'rb') as stream:
+                size = os.fstat(stream.fileno()).st_size
+                stream.seek(max(0, size - reach))
+                lines = stream.read().splitlines()
+        except OSError:
+            return fallback
+        for raw in reversed(lines):
+            if b'"timestamp"' not in raw or (b'"user"' not in raw and b'"assistant"' not in raw):
+                continue
+            try:
+                record = json.loads(raw)
+                if _spoken(record):
+                    return datetime.fromisoformat(record["timestamp"].replace('Z', '+00:00')).timestamp()
+            except (ValueError, AttributeError, TypeError, KeyError, RecursionError):
+                continue
+        if size <= reach:
+            break
+    return last_event(path, fallback)
 
 
 def context_tokens(path: Path) -> tuple[int, str]:

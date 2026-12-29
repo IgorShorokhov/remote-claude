@@ -5,7 +5,7 @@ import time
 
 from fastapi import HTTPException
 
-from . import agentctl, chat_lifecycle, chat_models, cli_controls, config, decision, models, pcguard, persistent, prefs, temporary, tmuxctl, transcript, uploads, users
+from . import agentctl, agents_view, chat_lifecycle, chat_models, cli_controls, config, decision, limits, models, pcguard, persistent, prefs, temporary, tmuxctl, transcript, uploads, users
 from .history import UUID_RE
 
 log = logging.getLogger(__name__)
@@ -30,6 +30,7 @@ async def touch(name):
 
 COMPACT_TOKENS = 80_000
 COMPACT_IDLE = 55 * 60
+HELPER_QUIET = 60 * 60
 CACHE_HOT_WINDOW = 58 * 60
 _compact_tried: dict[str, str] = {}
 
@@ -39,7 +40,7 @@ def file_stamp(sid):
     if path is None:
         return None
     st = path.stat()
-    return st.st_mtime_ns, st.st_size, transcript.last_event(path, st.st_mtime)
+    return st.st_mtime_ns, st.st_size, transcript.last_spoken(path, st.st_mtime)
 
 
 def compaction_due(sid):
@@ -65,7 +66,6 @@ async def start_compaction(name):
     except tmuxctl.TmuxError:
         log.warning('Automatic compaction was not delivered')
         return False
-    log.info('Chat runtime started an automatic compaction')
     return True
 
 
@@ -114,10 +114,19 @@ async def migrate(item, sid):
     return True
 
 
+def helpers_work(name, sid):
+    """Helpers of the chat work while the chat itself waits for them; one that has written nothing for an hour holds nobody awake."""
+    chat = agentctl.hub.get(name)
+    if chat is None or not chat.helpers:
+        return False
+    path = transcript.locate(config.HISTORY_DIR, sid)
+    return time.time() - max(chat.last_activity, agents_view.newest(path) if path else 0.0) < HELPER_QUIET
+
+
 async def expire_temporary(item, sid):
     """Clear temporary chat messages after its inactivity timeout while keeping the chat session active."""
     name = item['name']
-    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working) or persistent.holds_awake(sid):
+    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working) or persistent.holds_awake(sid) or await asyncio.to_thread(helpers_work, name, sid):
         return
     timeout = await asyncio.to_thread(prefs.temp_timeout_seconds)
     if timeout is None:
@@ -197,7 +206,7 @@ async def expire(item, sid, occupied):
     # how long the chat has been quiet; its input time and transcript say that. A terminal chat's activity is the tmux clock.
     seen = 0 if agentctl.has(name) else item['activity']
     last = max(last, seen, item['created'], before[2] if before else 0)
-    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working) or persistent.holds_awake(sid):
+    if cli_controls.busy(name) or tmuxctl.claude_starting(name) or (agentctl.has(name) and agentctl.chat_for(name).working) or persistent.holds_awake(sid) or await asyncio.to_thread(helpers_work, name, sid):
         return
     idle = now - last
     limit = await asyncio.to_thread(prefs.idle_seconds)
@@ -206,10 +215,11 @@ async def expire(item, sid, occupied):
     marker = await asyncio.to_thread(compaction_due, sid) if quiet else None
     if marker is not None:
         if idle > COMPACT_IDLE:
-            _compact_tried[sid] = marker
-            if await start_compaction(name):
+            if not await asyncio.to_thread(limits.exhausted) and await start_compaction(name):
+                _compact_tried[sid] = marker
+                log.warning('Chat %s: compacting before sleep, quiet for %d min', sid[:8], idle // 60)
                 return
-        elif limit is not None and idle > limit:
+        elif limit is not None and idle > limit and not await asyncio.to_thread(limits.exhausted):
             return  # keep a big hot chat awake until 55m compaction instead of sleeping uncompacted
     if limit is None or idle <= limit:
         return
@@ -220,7 +230,7 @@ async def expire(item, sid, occupied):
     await asyncio.to_thread(chat_lifecycle.save, sid, False, item['path'], before[2] if before else item['created'])
     await tmuxctl.kill(name)
     tmuxctl._recent_claude.pop(name, None)
-    log.info('Chat runtime put an idle chat to sleep')
+    log.warning('Chat %s: asleep, quiet for %d min', sid[:8], idle // 60)
 
 
 async def refresh():

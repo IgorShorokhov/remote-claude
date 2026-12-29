@@ -5,7 +5,7 @@ import re
 from urllib.parse import parse_qs
 
 from .config import PORTAL_ALT_HOSTS, PORTAL_HOST, ROLES_FILE, USERS_FILE, WEB_DIST_DIR
-from . import accounts, agentctl, agy_chat, approvals, browser_bridge, chat_queue, commands, connectors, education_ai, features, chats, config, devices, ext, folders, heartbeat, identity, limits, marks, memory_job, notify, persistent, personal, policy, prefs, presence, providers, rustvy, rustvy_opencode, skills, speech, ubuntu, usage, users, vpn
+from . import accounts, agentctl, agy_chat, approvals, assistant, browser_bridge, chat_queue, commands, connectors, education_ai, features, chats, config, devices, ext, folders, heartbeat, identity, limits, marks, memory_job, notify, persistent, personal, policy, prefs, presence, providers, rustvy, rustvy_opencode, skills, speech, ubuntu, usage, users, vpn
 from .api import build_router
 from .history import HistoryIndex
 from .roles import RolesStore
@@ -48,7 +48,7 @@ self.addEventListener('activate', (event) => {
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    async with heartbeat.lifespan(), presence.lifespan(app), browser_bridge.lifespan(app), usage.lifespan(), agy_chat.usage_lifespan(agentctl.hub), limits.lifespan(), chat_queue.lifespan(), approvals.lifespan():
+    async with heartbeat.lifespan(), presence.lifespan(app), browser_bridge.lifespan(app), usage.lifespan(), agy_chat.usage_lifespan(agentctl.hub), limits.lifespan(), chat_queue.lifespan(), approvals.lifespan(), assistant.lifespan():
         await agentctl.hub.warm()
         yield
 
@@ -68,6 +68,7 @@ def create_app(roles_file=None, host=None, users_file=None, alt_hosts=None) -> F
     app.include_router(build_router(history))
     app.include_router(marks.build_router())
     app.include_router(approvals.build_router())
+    app.include_router(assistant.build_router())
     app.include_router(chats.build_router(history))
     app.include_router(chat_queue.build_router())
     app.include_router(persistent.build_router())

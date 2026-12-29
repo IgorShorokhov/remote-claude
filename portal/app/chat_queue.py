@@ -250,7 +250,7 @@ async def _send(chat, sid: str, item: dict) -> bool:
     with _edit(sid) as doc:
         doc["items"] = [i for i in doc["items"] if i["id"] != item["id"]]
     _notes.pop(sid, None)
-    if item["text"].startswith("<portal-answer"):  # the feed draws it as a line of the portal, not as a message of the person
+    if item["text"].startswith(("<portal-answer", "<portal-watch")):  # the feed draws it as a line of the portal, not as a message of the person
         return True
     chat.emit({"type": "queue_sent", "sid": chat.session_id, "id": item["id"], "text": item["text"]})
     with contextlib.suppress(Exception):
@@ -296,6 +296,9 @@ def turn_over(chat, failed: bool, service: bool) -> None:
         with contextlib.suppress(HTTPException):
             with acting_as(chat):
                 pause(sid, FAILED if failed else None)
+        from . import assistant
+        if chat.seq > chat.live_after:
+            assistant.finished(chat)
     schedule(chat, SETTLE)
 
 

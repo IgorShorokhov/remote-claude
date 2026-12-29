@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-from . import config, connectors, ext, helpers, personal, statusline, users
+from . import assistant, config, connectors, ext, helpers, personal, statusline, users
 
 OWNER = "owner"
 GUEST = "guest"
@@ -139,6 +139,11 @@ WAKE_BROWSER = (
 PROMPT_HOOK = {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": ext.hook_command()}]}]}
 
 
+# Without its own number Claude Code takes the one Anthropic sends it (400 thousand in December 2026) and compacts a chat at 367 thousand tokens
+# out of the million the model holds. A smaller model still compacts at its own limit.
+COMPACT_WINDOW = 1_000_000
+
+
 def prompt_hook() -> dict:
     return {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": ext.hook_command()}, {"type": "command", "command": helpers.hook_command()}]}]}
 # Agent mode talks to Claude in stream-json and asks the portal about permissions; there is no terminal, so no voice mode or status line.
@@ -147,7 +152,7 @@ STREAM_FLAGS = ["--output-format", "stream-json", "--verbose", "--input-format",
 # Dictation: Claude Code's own voice mode, fed by the server's virtual microphone (dictation.py). Hold mode keeps the text from being sent.
 VOICE = {"voice": {"enabled": True, "mode": "hold"}, "language": "russian",
          "statusLine": {"type": "command", "command": statusline.command()}}
-SETTINGS = json.dumps({"autoMemoryEnabled": False, **VOICE, "hooks": {**PROMPT_HOOK, "PreToolUse": [
+SETTINGS = json.dumps({"autoMemoryEnabled": False, "autoCompactWindow": COMPACT_WINDOW, **VOICE, "hooks": {**PROMPT_HOOK, "PreToolUse": [
     {"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": WAKE_BROWSER}]}]}})
 
 
@@ -170,6 +175,12 @@ SERVER_SCREEN = "mcp__server-screen"
 # own plan: the server finds the plan by the account's Google email in ZFC_ACCOUNT, ZFC_OWNER marks the owner (decision 323).
 PLANNER_MCP = "/opt/zfc-planner/app/mcp_server.py"
 PLANNER = "mcp__planner"
+# The owner's Yandex Disk, while the service of infra/86-yadisk.py listens: only the owner's chats, which it tells apart by this entry
+# (decision 358).
+YADISK_MCP = "/opt/agent-portal/app/app/yadisk_mcp.py"
+YADISK_SOCKET = "/run/agent-yadisk.sock"
+YADISK = "mcp__yadisk"
+ASSISTANT = "mcp__assistant"
 
 
 # Without a rule the portal would ask before every click. The extension has its own switch and scope; running JavaScript in signed-in
@@ -178,7 +189,7 @@ BROWSER_PERMISSIONS = {"allow": ["mcp__laptop-browser", "mcp__laptop-pc", "mcp__
 # The owner's chats run without confirmation prompts (decision 243). The deny rules for secrets live in the managed settings
 # (/etc/claude-code/managed-settings.json, infra/42-claude-code.sh), which outrank these, so they still hold. Guests keep BROWSER_PERMISSIONS.
 OWNER_PERMISSIONS = {"allow": ["Bash", "Read", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch",
-                               "mcp__laptop-browser", "mcp__laptop-pc", SERVER_SCREEN, PLANNER, OWNER_BROWSER],
+                               "mcp__laptop-browser", "mcp__laptop-pc", SERVER_SCREEN, PLANNER, YADISK, ASSISTANT, OWNER_BROWSER],
                      "deny": list(OWNER_CONNECTORS)}
 
 
@@ -205,7 +216,7 @@ PLAN_RULE = (
     "Plan: work with three or more real stages gets a plan, kept with TaskCreate and TaskUpdate; the chat shows it as steps above the message field, "
     "with the running one marked. Create all steps first, 3 to 9 of them, each named by its result in the user's language in at most eight words, "
     "with activeForm for the running step. Set in_progress before a step and completed right after it, one step at a time; add or rename steps when the work "
-    "changes. No plan for quick questions and small edits, and do not retell the plan in the reply."
+    "changes. When helpers work side by side, set each running step's owner to the helper's name (yours stays without one). No plan for quick questions and small edits, and do not retell the plan in the reply."
 )
 
 
@@ -226,6 +237,8 @@ def mcp_config(uid: str | None = None, screen: bool = False) -> str:
         if os.path.exists(PLANNER_MCP) and (screen or mail) else {}
     return json.dumps({"mcpServers": {"laptop-browser": server(BROWSER_MCP, "browser_mcp.py"), "laptop-pc": server(PC_MCP, "pc_mcp.py"),
                                       **({"server-screen": server(SCREEN_MCP, "server_screen_mcp.py")} if screen else {}),
+                                      **({"yadisk": server(YADISK_MCP, "yadisk_mcp.py")} if screen and os.path.exists(YADISK_SOCKET) else {}),
+                                      **({"assistant": assistant.server()} if screen and assistant.everywhere() else {}),
                                       **({"owner-requests": server(REQUESTS_MCP, "approvals_mcp.py")} if uid and not screen else {}),
                                       **planner,
                                       **(connectors.servers(account) if account else {})}})
@@ -242,12 +255,12 @@ def settings(who: str, agent: bool = False) -> str:
     voice = {} if agent else VOICE
     mine = connectors.trusted(users.uid() or users.primary_id() or "")
     if who == OWNER:
-        return json.dumps({"autoMemoryEnabled": False, "env": MODEL_FLOOR, **voice, "permissions": {**OWNER_PERMISSIONS, "allow": [*OWNER_PERMISSIONS["allow"], *mine]}, "hooks": {**prompt_hook(), "PreToolUse": [
+        return json.dumps({"autoMemoryEnabled": False, "autoCompactWindow": COMPACT_WINDOW, "env": MODEL_FLOOR, **voice, "permissions": {**OWNER_PERMISSIONS, "allow": [*OWNER_PERMISSIONS["allow"], *mine]}, "hooks": {**prompt_hook(), "PreToolUse": [
             {"matcher": "mcp__claude-in-chrome__.*", "hooks": [{"type": "command", "command": WAKE_BROWSER}]}]}})
     # The global CLAUDE.md is the owner's: its server and laptop notes stay out of other accounts' chats.
     own = str(config.HOME / ".claude/CLAUDE.md")
     # Guest chats run as the same Linux user, which has passwordless sudo: a guest's sudo would be root, so it is denied here.
-    return json.dumps({"autoMemoryEnabled": False, "env": {**MODEL_FLOOR, **(own_accounts() if agent else {})}, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
+    return json.dumps({"autoMemoryEnabled": False, "autoCompactWindow": COMPACT_WINDOW, "env": {**MODEL_FLOOR, **(own_accounts() if agent else {})}, **voice, "claudeMdExcludes": sorted({own, os.path.realpath(own)}),
                        "hooks": prompt_hook(), "permissions": {**BROWSER_PERMISSIONS, "allow": [*BROWSER_PERMISSIONS["allow"], *mine, f"Edit(/{memory_path()})", f"Write(/{memory_path()})"], "deny": [*OWNER_CONNECTORS, OWNER_BROWSER, "Bash(sudo:*)", f"Read(/{config.HOME}/.local/state/agent-portal/**)"]}})
 
 PROMPTS = {
@@ -309,12 +322,18 @@ def claude_args(who: str, agent: bool = False, task_scale: str | None = None) ->
     return args + ["--mcp-config", mcp_config(uid, who == OWNER)] if who == OWNER or uid else args
 
 
+def assistants(command: list[str]) -> bool:
+    return any(flag in ("--resume", "--session-id") and assistant.is_chat(value) for flag, value in zip(command, command[1:]))
+
+
 def with_identity(command: list[str], who: str, task_scale: str | None = None) -> list[str]:
-    return [command[0], *claude_args(who, task_scale=task_scale), *command[1:]]
+    args = assistant.launch_args(MODEL_FLOOR, neutralize) if assistants(command) else claude_args(who, task_scale=task_scale)
+    return [command[0], *args, *command[1:]]
 
 
 def with_agent_identity(command: list[str], who: str, task_scale: str | None = None) -> list[str]:
-    return [command[0], *claude_args(who, agent=True, task_scale=task_scale), *STREAM_FLAGS, *command[1:]]
+    args = assistant.launch_args(MODEL_FLOOR, neutralize) if assistants(command) else claude_args(who, agent=True, task_scale=task_scale)
+    return [command[0], *args, *STREAM_FLAGS, *command[1:]]
 
 
 def neutralize(text: str) -> str:

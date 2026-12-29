@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import api_agent_run, backup_agent, config, opencode_chats, opencode_client, outbox
+from . import api_agent_run, backup_agent, config, opencode_chats, opencode_client, outbox, uploads
 from .transcript import status as transcript_status
 
 
@@ -306,6 +306,10 @@ def build_router() -> APIRouter:
         with database() as db:
             get_chat(db, sid)
         return opencode_chats.stream_outbox(workspace(sid), name)
+
+    @router.get("/chats/{sid}/uploads/raw")
+    async def upload_progress(sid: str, upload: str = Query(..., max_length=36)):
+        return uploads.received(upload)
 
     @router.post("/chats/{sid}/uploads/raw", status_code=201)
     async def upload(sid: str, request: Request, name: str = Query(..., max_length=200)):

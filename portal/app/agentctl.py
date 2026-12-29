@@ -32,7 +32,9 @@ MESSAGE_ID = re.compile(r"<portal-message-id>([0-9a-fA-F-]{8,64})</portal-messag
 INPUT_SHOWN = 6000
 RATE_KINDS = {"five_hour": "five_hour", "seven_day": "seven_day"}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-COMPACT_SWITCH_TOKENS = 20_000
+# The instructions and tools of a chat alone take 40 thousand tokens and more, and a summary comes on top of them: below this a compaction
+# would free next to nothing, so the model is changed at once.
+COMPACT_SWITCH_TOKENS = 80_000
 COMPACT_SWITCH_TIMEOUT = 900.0
 # A change that needs no compaction ends within this time and is answered at once; a longer one goes on by itself and reports its steps.
 SWITCH_ANSWER = 2.5
@@ -41,6 +43,7 @@ CACHE_HOT_WINDOW = 58 * 60
 QUIET_COMMAND = re.compile(r"\s*/(?:compact|clear|context|usage|cost|model|status)(?:\s|$)")
 # How long a turn that left its own background work running stays silent before the person is told anyway.
 BACKGROUND_WAIT = 30 * 60
+HELPER_TASKS = ("local_agent", "remote_agent", "local_workflow", "workflow")
 # Processes of other services (the Education assistant) live in the same host but are not Code Web chats.
 SERVICES = ("education", "agyusage")
 
@@ -168,6 +171,12 @@ class Chat:
         self.compacted = False
         self.background: set[str] = set()
         self.earlier: set[str] = set()
+        self.helpers: set[str] = set()
+        self.tasks_listed = False
+        self.turning = False
+        self.stream_turn = None
+        self.message_id: str | None = None
+        self.late = False
         self.told = False
         self.quiet = False
         self.stopped = False
@@ -207,17 +216,20 @@ class Chat:
         if kind == "user":
             self.busy = True
             self.ending = None
-            self.last_text = ""
             self.last_activity = time.time()
-            self.blocks.clear()
-            self.thinking_blocks.clear()
-            self.block_kinds.clear()
-            self.thinking_tokens = 0
-            self.preview = None
-            self.thinking_preview = None
-            self.active_tool = None
-            self.running_tools.clear()
-            self.part += 1
+            self.late = self.turning
+            if not self.turning:
+                self.last_text = ""
+                self.blocks.clear()
+                self.thinking_blocks.clear()
+                self.block_kinds.clear()
+                self.thinking_tokens = 0
+                self.preview = None
+                self.thinking_preview = None
+                self.active_tool = None
+                self.running_tools.clear()
+                self.part += 1
+            self.turning = True
             content = (message.get("message") or {}).get("content")
             text = content if isinstance(content, str) else ""
             found = MESSAGE_ID.search(text)
@@ -225,9 +237,13 @@ class Chat:
             self.taken.append(self.turn_id)
             self.quiet = QUIET_COMMAND.match(text) is not None
             self.stopped = False
+            if self.compact_info is None and not self.late and re.match(r"^/compact(?:\s|$)", text.lstrip()):
+                # A portal that restarted reads this in the log: without it the page would say that the context is full.
+                self.compact_info = {"why": "switch" if self.switch else "manual", "since": time.time()}
             if not self.quiet:
                 # One "ready" per message of the person; work that was already running is not part of this answer.
-                self.person, self.told, self.earlier = True, False, set(self.background)
+                self.earlier = set(self.background) - (set() if self.told else self.helpers)
+                self.person, self.told = True, False
                 self.stop_waiting()
         elif kind == "control_request" and (message.get("request") or {}).get("subtype") == "interrupt":
             self.stopped = True
@@ -238,6 +254,8 @@ class Chat:
                 self.emit({"type": "agent_state", "sid": self.session_id})
 
     def apply_out(self, kind, message):
+        if message.get("parent_tool_use_id") and kind in ("assistant", "user", "stream_event"):
+            return
         if kind == "control_response":
             response = message.get("response") or {}
             future = self.futures.pop(response.get("request_id"), None)
@@ -283,7 +301,22 @@ class Chat:
                     self.emit({"type": "agent_state", "sid": self.session_id})
             elif sub == "background_tasks_changed":
                 tasks = message.get("tasks")
-                self.background = {str(t.get("task_id")) for t in tasks if isinstance(t, dict)} if isinstance(tasks, list) else set()
+                tasks = [t for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
+                self.tasks_listed = True
+                self.background = {str(t.get("task_id")) for t in tasks}
+                self.helpers = {str(t.get("task_id")) for t in tasks if t.get("task_type") in HELPER_TASKS}
+                self.emit({"type": "agent_state", "sid": self.session_id})
+            elif sub == "task_progress":
+                if self.live_after and not self.tasks_listed and message.get("subagent_type") and message.get("task_id"):
+                    known = str(message["task_id"]) in self.helpers
+                    self.background.add(str(message["task_id"]))
+                    self.helpers.add(str(message["task_id"]))
+                    if not known:
+                        self.emit({"type": "agent_state", "sid": self.session_id})
+            elif sub == "task_notification":
+                self.background.discard(str(message.get("task_id")))
+                self.helpers.discard(str(message.get("task_id")))
+                self.emit({"type": "agent_state", "sid": self.session_id})
             elif sub == "compact_boundary":
                 self.compacted = True
                 self.compact_done += 1
@@ -312,6 +345,10 @@ class Chat:
             service = self.quiet or (self.compacted and not self.person)
             aborted = self.stopped or str(message.get("terminal_reason") or "").startswith("aborted")
             self.compacted = self.quiet = self.stopped = self.person = False
+            self.turning = False
+            origin = message.get("origin")
+            if self.told and self.late and not (isinstance(origin, dict) and origin.get("kind") not in (None, "human")):
+                self.told = self.late = False
             for used, info in (message.get("modelUsage") or {}).items() if isinstance(message.get("modelUsage"), dict) else ():
                 if isinstance(info, dict) and type(info.get("contextWindow")) is int and info["contextWindow"] > 0:
                     WINDOWS[models.observed(used)] = info["contextWindow"]
@@ -363,7 +400,8 @@ class Chat:
         """Tell the person once that their message is answered: not while this answer still waits for its own background work, and
         not again for the turns Claude starts by itself after that."""
         self.stop_waiting()
-        if self.told or persistent.quiet(self):
+        from . import assistant
+        if self.told or persistent.quiet(self) or assistant.quiet(self):
             return
         if not failed and self.background - self.earlier:
             if self.seq > self.live_after:
@@ -374,6 +412,7 @@ class Chat:
         self.tell("Claude stopped with an error" if failed else "The answer is ready")
 
     def tell(self, text):
+        self.stop_waiting()
         if not self.told:
             self.told = True
             self.answer_ready()
@@ -400,7 +439,8 @@ class Chat:
         self.thinking_preview = {
             "type": "thinking_preview",
             "sid": self.session_id,
-            "turn_id": self.turn_id,
+            "turn_id": self.stream_turn or self.turn_id,
+            **({"mid": self.message_id} if self.message_id else {}),
             "stream_id": self.stream,
             "part_id": f"part-{self.part}",
             "text": text,
@@ -420,8 +460,11 @@ class Chat:
         what = event.get("type")
         if what == "message_start":
             self.stop_waiting()
-            self.busy = True
+            self.busy = self.turning = True
             self.ending = None
+            self.stream_turn = self.turn_id
+            ident = (event.get("message") or {}).get("id")
+            self.message_id = ident if isinstance(ident, str) else None
             self.blocks.clear()
             self.thinking_blocks.clear()
             self.block_kinds.clear()
@@ -465,8 +508,9 @@ class Chat:
                 self._finish_thinking_preview()
                 self.blocks[index] = self.blocks.get(index, "") + delta["text"]
                 text = transcript.visible("\n\n".join(self.blocks[i] for i in sorted(self.blocks)), live=True)
-                self.preview = {"type": "terminal_preview", "sid": self.session_id, "turn_id": self.turn_id, "stream_id": self.stream,
-                                "part_id": f"part-{self.part}", "split": False, "text": text, "cols": 400, "source": "agent"}
+                self.preview = {"type": "terminal_preview", "sid": self.session_id, "turn_id": self.stream_turn or self.turn_id, "stream_id": self.stream,
+                                "part_id": f"part-{self.part}", "split": False, "text": text, "cols": 400, "source": "agent",
+                                **({"mid": self.message_id} if self.message_id else {})}
                 self.preview_version += 1
                 self.wake()
         elif what == "content_block_stop":
@@ -479,7 +523,9 @@ class Chat:
         self.stop_waiting()
         self.alive = False
         self.code = code
-        self.busy = False
+        self.busy = self.turning = False
+        self.helpers.clear()
+        self.background.clear()
         self.compacting = False
         self.compact_info = None
         if self.switch and self.switch["phase"] != "failed":
@@ -526,7 +572,13 @@ class Chat:
         """The model is being changed right now, or the change is next and nothing else runs: messages wait for it on the server."""
         if not self.switch or self.switch["phase"] == "failed":
             return False
-        return self.switch["phase"] != "waiting" or not self.working
+        return self.switch_phase != "waiting" or not self.working
+
+    @property
+    def switch_phase(self):
+        """A portal that restarted in the middle of a change finds the chat still being compacted for it."""
+        phase = self.switch["phase"]
+        return "compacting" if phase == "waiting" and self.compacting and (self.compact_info or {}).get("why") == "switch" else phase
 
     def status(self):
         if not self.alive:
@@ -734,18 +786,25 @@ class Chat:
 
     def switch_view(self) -> dict | None:
         s = self.switch
-        return {k: s[k] for k in ("id", "model", "effort", "label", "phase", "at", "tokens", "error") if s.get(k) is not None} if s else None
+        return {**{k: s[k] for k in ("id", "model", "effort", "label", "at", "tokens", "error") if s.get(k) is not None}, "phase": self.switch_phase} if s else None
 
     def _stage(self, phase, **extra):
         if self.switch:
             self.switch = {**self.switch, "phase": phase, **extra}
             self.emit({"type": "agent_state", "sid": self.session_id})
 
+    @staticmethod
+    def _switch_root(s: dict) -> str:
+        return s.get("chain") or s["id"]
+
     async def plan_switch(self, model, effort):
-        self.switch = self._new_switch(model, effort) if model or effort else None
-        self.meta["switch"] = {"model": model, "effort": effort} if self.switch else {}
-        await self.hub.call({"op": "meta", "name": self.name, "meta": {"switch": self.meta["switch"]}})
+        planned = self._new_switch(model, effort) if model or effort else None
+        self.switch = planned
+        meta_switch = {"model": model, "effort": effort} if planned else {}
+        self.meta["switch"] = meta_switch
+        await self.hub.call({"op": "meta", "name": self.name, "meta": {"switch": meta_switch}})
         self.emit({"type": "agent_state", "sid": self.session_id})
+        return planned
 
     def check_change(self, model, effort):
         if model is not None and models.engine_of(model) != self.engine:
@@ -763,15 +822,30 @@ class Chat:
         self.check_change(model, effort)
         if not self.alive:
             raise TmuxError(409, "Claude has stopped; wake the chat")
-        if self.switch and self.switch["phase"] in ("compacting", "switching"):
-            busy = TmuxError(409, "The model is already being changed")
-            busy.model_unchanged = True
-            raise busy
+        give_up = time.monotonic() + CALL_TIMEOUT + 1
+        while self.switch and self.switch_phase == "switching":
+            if time.monotonic() > give_up:
+                busy = TmuxError(409, "The model is already being changed")
+                busy.model_unchanged = True
+                raise busy
+            await asyncio.sleep(0.05)
+        if self.switch and self.switch_phase == "compacting":
+            new_id = uuid.uuid4().hex
+            chain = self._switch_root(self.switch)
+            self.switch = {k: v for k, v in self.switch.items() if k != "cancelled"} | {
+                "id": new_id, "chain": chain, "model": model, "effort": effort, "label": models.label(model) if model else None
+            }
+            meta_switch = {"model": model, "effort": effort}
+            self.meta["switch"] = meta_switch
+            self.emit({"type": "agent_state", "sid": self.session_id})
+            if self.switch and self.switch.get("id") == new_id:
+                await self.hub.call({"op": "meta", "name": self.name, "meta": {"switch": meta_switch}})
+            return {**self.menu(), "switch": self.switch_view()}
         if self.working and model == (self.meta.get("model") or self.current_model) and effort in (None, self.meta.get("effort") or None):
             await self.plan_switch(None, None)
             return self.menu()
-        await self.plan_switch(model, effort)
-        ident = self.switch["id"]
+        planned = await self.plan_switch(model, effort)
+        ident = planned["id"] if planned else None
         if not self.working:
             from . import chat_queue
             task = chat_queue.schedule(self)
@@ -779,8 +853,8 @@ class Chat:
             if self.switch is None:
                 data = self.menu()
                 label = next((r["label"] for r in data["models"] if r["id"] == data["selected"]), data["selected"])
-                return {**data, "model": model or data["selected"], "model_state": "cli_confirmed", "cli_model": label, "compacted": False}
-            if self.switch["id"] == ident and self.switch["phase"] == "failed":
+                return {**data, "model": data["selected"], "model_state": "cli_confirmed", "cli_model": label, "compacted": False}
+            if ident and self.switch["id"] == ident and self.switch["phase"] == "failed":
                 failed = TmuxError(409, self.switch.get("error") or "The model was not changed")
                 failed.model_unchanged = True
                 self.switch = None
@@ -789,23 +863,39 @@ class Chat:
 
     async def cancel_switch(self):
         s = self.switch
-        if not s or s["phase"] in ("waiting", "failed"):
+        phase = self.switch_phase if s else None
+        if not s or phase in ("waiting", "failed"):
             await self.plan_switch(None, None)
-        elif s["phase"] == "compacting":
+        elif phase == "compacting":
             self.switch = {**s, "cancelled": True}
             await self.interrupt()
         else:
             raise TmuxError(409, "The model is already being changed")
 
+    def _wanted(self, model, effort):
+        """What to set after the compaction: the person may have picked another model meanwhile."""
+        s = self.switch
+        if s and self.switch_phase == "compacting":
+            return (s["model"] if s.get("model") is not None else model, s.get("effort"))
+        return (model, effort)
+
     async def run_switch(self):
         wanted = self.switch
+        if not wanted:
+            return
+        root = self._switch_root(wanted)
+        # Taken before anything is awaited: a second wish in the same moment would replace this one, and the chat would say "switching" for ever.
+        self._stage("switching")
         try:
             await self.operate(wanted["model"], wanted["effort"])
-        except TmuxError as error:
-            if self.switch and self.switch["id"] == wanted["id"]:
+        except Exception as error:
+            if not isinstance(error, TmuxError):
+                log.exception("model switch failed unexpectedly in %s", self.name)
+            detail = error.detail if isinstance(error, TmuxError) else str(error)[:200] or "The model was not changed"
+            if self.switch and self._switch_root(self.switch) == root:
                 gone = self.switch.get("cancelled")
                 self.meta["switch"] = {}
-                self.switch = None if gone else {**self.switch, "phase": "failed", "error": error.detail}
+                self.switch = None if gone else {**self.switch, "phase": "failed", "error": detail}
                 try:
                     await self.hub.call({"op": "meta", "name": self.name, "meta": {"switch": {}}})
                 except TmuxError:
@@ -818,7 +908,7 @@ class Chat:
             await chat_models.remember_session(self.name, confirmed=True)
         except Exception:
             log.warning("the picked model of %s was not saved", self.name)
-        if self.switch and self.switch["id"] == wanted["id"]:
+        if self.switch and self._switch_root(self.switch) == root:
             await self.plan_switch(None, None)
 
     async def _compact_for_switch(self) -> bool:
@@ -864,13 +954,16 @@ class Chat:
         if model_changed:
             if current_canon and target_canon and await asyncio.to_thread(self._should_compact_before_switch, current_canon, target_canon):
                 compacted = await self._compact_for_switch()
-                if not compacted and await asyncio.to_thread(lambda: context_of(self.session_id)[0]) > window_of(model) * WINDOW_SHARE:
+                model, effort = self._wanted(model, effort)
+                self._stage("switching")
+                if model is not None and not compacted and await asyncio.to_thread(lambda: context_of(self.session_id)[0]) > window_of(model) * WINDOW_SHARE:
                     raise TmuxError(409, f"The chat is too long for {models.label(model)} and could not be compacted")
-            self._stage("switching")
-            await self.request("set_model", model=model)
-            self.meta["model"] = model
-            self.meta["model_state"] = "cli_confirmed"
-            self.current_model = model
+            if model is not None:
+                self._stage("switching")
+                await self.request("set_model", model=model)
+                self.meta["model"] = model
+                self.meta["model_state"] = "cli_confirmed"
+                self.current_model = model
         elif model is not None:
             self.meta["model_state"] = "cli_confirmed"
         if effort is not None:
@@ -890,10 +983,16 @@ class Chat:
         self.compact_info = {"why": why, "since": time.time()}
         self.busy = True
         sid = getattr(self, "session_id", None)
+        used = self.meta.get("last_used")
         if getattr(self, "subs", None) is not None:
             self.emit({"type": "agent_state", "sid": sid})
         try:
             await self.say("/compact" + (" " + instructions if instructions else ""))
+            if why == "idle":
+                if used is not None:
+                    self.meta["last_used"] = used
+                else:
+                    self.meta.pop("last_used", None)
         except Exception:
             self.compacting = False
             self.compact_info = None
